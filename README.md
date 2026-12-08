@@ -78,7 +78,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 
 **Proof is checked before velocity.** `EdgeGuard` verifies the proof before it spends any velocity budget. Otherwise a thief holding only the token could drain the victim's budget, or trip the victim's containment, with unsigned noise. `testUnsignedNoiseDoesNotDrainVelocityBudget` sends 100 bad proofs and then a good one, and a mutation that adds a velocity charge before the proof check shows the test notices.
 
-**A stolen token is evidence, not noise.** Validly signed proofs from the *wrong* key mean the token has left the device. After `stolenTokenThreshold` (default 3) the edge revokes the session. The flip side, stated plainly: someone who steals a token can force that session to be revoked (three wrong-key proofs with a leaked access token, or presenting any retired refresh token, which revokes before any proof is checked). Because containment holds sign-in per principal, a forced revocation also refuses **new sign-ins for the whole account, on every device, until a human review** releases it; the other devices' live sessions keep working. That is the right outcome for a leaked credential, but it is a deliberate choice.
+**A stolen token is evidence, not noise.** Validly signed proofs from the *wrong* key mean the token has left the device. After `stolenTokenThreshold` (default 3) the edge revokes the session. The flip side, stated plainly: someone who steals a token can force that session to be revoked (three wrong-key proofs with a leaked access token; presenting an older retired refresh token, which revokes before any proof is checked; or presenting the previous refresh token with a validly signed proof from any other key). Because containment holds sign-in per principal, a forced revocation also refuses **new sign-ins for the whole account, on every device, until a human review** releases it; the other devices' live sessions keep working. That is the right outcome for a leaked credential, but it is a deliberate choice.
 
 **Refresh rotation with reuse detection, without punishing honest retries.** Every refresh rotates the refresh token. If the response is lost (the network dropped, iOS suspended the app) the device retries with the token it still holds, possibly minutes later. That is not theft: until the rotated grant is first used for a request (and in any case for `refreshGraceMillis`, default 30 s), the *previous* token with a proof from the *bound* key gets the same rotated grant back. A retry whose proof merely fails (clock skew, say) is refused, not punished. Any older retired token, the previous token from another key, or the previous token after the rotated grant was used, revokes the session: outside an honest retry, holding a retired token means the credential leaked. With binding on, the thief's refresh is refused outright; reuse detection is the backstop (the naive drill shows it catching the theft only when the device next refreshes).
 
@@ -121,7 +121,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 - **A velocity trip ends every live session of that principal,** because the budget is per principal. A burst from one hijacked session therefore also signs out the user's other devices, by design.
 - **The per-principal session cap can be used to sign other devices out.** Anyone holding the account's primary credentials can sign in `maxSessionsPerPrincipal` times and end the user's other sessions; those devices see `.needsSignIn` (no order, no containment).
 - **Refused requests still use the key's replay quota.** A proof is recorded once it is verified, before scope and velocity are checked, so a client that hammers through 429s can fill its own quota and be refused with `.replayCacheFull` for about a minute (the proof window plus allowed clock skew). Clients should back off on 429.
-- **Revoked sessions are eventually pruned.** When the session table fills, revoked sessions are dropped first; after that the pull path answers `.unknownToken` with no order, and the device signs in again.
+- **Revoked sessions are eventually pruned.** When the session table fills, revoked sessions and sessions past their refresh window are dropped (live sessions never are; if the table is still full, sign-in gets `.sessionTableFull`); after a revoked session is pruned the pull path answers `.unknownToken` with no order, and the device signs in again.
 - **Containment state is in memory on the device.** After a relaunch the controller starts `.normal` with no bound session, and stays that way until the app tries to sign in: only then does the edge's refusal hand it an order to adopt with `applyRefusedSignIn(_:)`. Until that first sign-in attempt the app shows "normal" (it has no tokens, so it makes no authenticated calls, but local agent tools are not yet quarantined). An app that needs the device itself to remember (offline UI, tools available before sign-in) should persist the contained state, for example in the Keychain. The edge's hold lasts as long as the revoked session is kept; if the session table fills and revoked sessions are pruned, the hold goes with them.
 - **A contained device makes no authenticated calls,** so the release reaches it by silent push. An app that must recover without push needs a status endpoint to poll; that is not modelled here.
 - **A session the server has forgotten is not containment.** When the server no longer knows the access token or the refresh token, `ProtectedClient` returns `.needsSignIn` and the vault drops the grant; the app shows sign-in.
@@ -142,7 +142,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 ## Install
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.6.1")
+.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.6.2")
 ```
 
 ```swift
@@ -196,16 +196,9 @@ await gate.register(ToolSpec(name: "transfer", effect: .write(.high), outputProv
 git clone https://github.com/rajatslakhina/machine-speed-containment-kit.git
 cd machine-speed-containment-kit
 swift test
-bash scripts/mutation-check.sh   # 58 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
+bash scripts/mutation-check.sh   # 58 mutants; needs python3 (installed with Xcode or the Command Line Tools, which `swift` needs anyway) and perl; must print "survivors: 0"
 ```
 
 ## Verification
 
-What was actually run, and what it showed (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):
-
-- **Clean build:** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
-- **Tests:** `swift test` runs **139 tests, 0 failures**.
-- **Mutation check:** `scripts/mutation-check.sh` builds and tests 58 mutants; **all 58 are killed** (a test fails for each).
-- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner: build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. All three were green on code commit fd4e233 (Actions run 48072062939). The CI log shows "Executed 139 tests, with 0 failures", 58 mutants "killed" and "survivors: 0". Two intermediate commits between v2.3.0 and v2.4.0 (40ed7fb, fe2a135) failed CI and were fixed in e76369d before v2.4.0 was tagged; the v2.5.0 release notes explain what failed.
-- **Simulator:** this package has no app of its own. The companion demo app (linked at the top) was built against a tagged release of this package resolved from GitHub, launched on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run.
-- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
+VERIFICATION_PLACEHOLDER

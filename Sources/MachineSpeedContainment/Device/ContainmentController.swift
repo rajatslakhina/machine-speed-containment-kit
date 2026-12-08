@@ -65,10 +65,12 @@ public enum OrderOutcome: Sendable, Equatable {
 /// contain order, or a release that arrives without its contain), the
 /// state changes *before* it awaits the wipe. Anything that checks state
 /// during that suspension (the tool gate, a feature screen) already sees
-/// the new state, so there is no window in which this controller is wiping
-/// credentials while tools still run. Every wipe is scoped to the order's
-/// session, so a wipe the vault actor runs late can never destroy a grant
-/// installed by a later sign-in.
+/// the new state: every state check made after the flip sees containment.
+/// (A tool call that passed its check just before the flip still runs, and
+/// a handler already running is not interrupted; see the README's honest
+/// limits.) Every wipe is scoped to the order's session, so a wipe the
+/// vault actor runs late can never destroy a grant installed by a later
+/// sign-in.
 ///
 /// **Monotonic.** Only a verified release order leaves `.contained`, and
 /// only a new sign-in (or a verified contain order) leaves `.awaitingSignIn`.

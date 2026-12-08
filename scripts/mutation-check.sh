@@ -3,7 +3,8 @@
 # credits, rebuilds, runs the tests, and restores the file. Every mutant must
 # be "killed" (a test fails, or the run exceeds 10 minutes). A mutant that
 # does not compile, or a pattern that does not match the source exactly
-# once, counts as a failure too. Needs python3 and perl (both ship with macOS).
+# once, counts as a failure too. Needs python3 (installed with Xcode or the
+# Command Line Tools, which swift needs anyway) and perl.
 # Exit code = number of mutants that were not killed, so CI enforces it.
 set -u
 cd "$(dirname "$0")/.."

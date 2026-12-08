@@ -291,7 +291,7 @@ struct DrillWorld {
             edgeConfiguration.highImpactPolicy = .init(capacity: 1_000_000, refillPerSecond: 1_000_000)
         }
         let edge = EdgeGuard(configuration: edgeConfiguration, clock: clock,
-                             verifier: configuration.makeVerifier(edgeConfiguration.verifier))
+                             verifier: configuration.makeVerifier(edgeConfiguration.clamped.verifier))
         let key = try SoftwareProofKey()
         let vault = CredentialVault(key: key, refresher: InProcessTokenRefresher(edge: edge), clock: clock,
                                     tokenURL: MachineSpeedDrill.tokenURL)
