@@ -233,4 +233,11 @@ bash scripts/mutation-check.sh   # 58 mutants in a temporary copy (your working 
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+What was actually run, and what it showed:
+
+- **Clean build (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
+- **Tests:** `swift test` runs **141 tests, 0 failures**.
+- **Mutation check:** `scripts/mutation-check.sh` prints "baseline: ok", then builds and tests 58 mutants; **all 58 are killed** (a test fails for each).
+- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner (Xcode 26.6, Swift 6.3.3): build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. All three were green on code commit 5111ef6 (Actions run 48098735976); the log shows "Executed 141 tests, with 0 failures", "baseline: ok", 58 mutants "killed" and "survivors: 0". Earlier, two intermediate commits between v2.3.0 and v2.4.0 (40ed7fb, fe2a135) failed CI and were fixed in e76369d before v2.4.0 was tagged (the v2.5.0 release notes explain what failed); de1c1ce failed the new baseline because Swift 6.3.3 crashed compiling two new tests, fixed in 5111ef6.
+- **Simulator:** this package has no app of its own. The [companion demo app](https://github.com/rajatslakhina/machine-speed-containment-demo-app) v1.0.0 was built against release 2.6.2 resolved from GitHub, launched in ten scenarios on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run. 2.6.3 changes only documentation, tests and the mutation script.
+- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
