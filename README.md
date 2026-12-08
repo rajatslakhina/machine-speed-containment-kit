@@ -186,4 +186,11 @@ bash scripts/mutation-check.sh   # 52 mutants; needs python3 and perl (both ship
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+What was actually run, and what it showed (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):
+
+- **Clean build:** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
+- **Tests:** `swift test` runs **130 tests, 0 failures**.
+- **Mutation check:** `scripts/mutation-check.sh` builds and tests 52 mutants; **all 52 are killed** (a test fails for each).
+- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner: build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. All three were green on the commit that introduced the 130-test suite; the CI log shows "Executed 130 tests, with 0 failures", 52 mutants "killed" and "survivors: 0".
+- **Simulator:** this package has no app of its own. The companion demo app (linked at the top) was built against a tagged release of this package resolved from GitHub, launched on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run.
+- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
