@@ -156,7 +156,9 @@ public actor EdgeGuard {
         var previousRefreshToken: String?
         var rotatedAt: Int64
         /// Set once the rotated grant has been used for a request; until
-        /// then a retry with the previous refresh token is honest.
+        /// then (and in any case for `refreshGraceMillis` after the
+        /// rotation) a bound-key retry with the previous refresh token is
+        /// honest.
         var rotationConfirmed: Bool
         /// Issue order, for evicting a principal's oldest session.
         let issueNumber: UInt64
@@ -356,7 +358,8 @@ public actor EdgeGuard {
         }
 
         // The bound key used the rotated access token: the rotation is
-        // confirmed, so the previous refresh token is now retired for good.
+        // confirmed, so the previous refresh token is retired for good once
+        // `refreshGraceMillis` after the rotation has passed.
         if !session.rotationConfirmed {
             session.rotationConfirmed = true
             sessions[id] = session

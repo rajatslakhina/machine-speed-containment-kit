@@ -1,28 +1,39 @@
 #!/usr/bin/env bash
-# Mutation check: each `run` line deletes or weakens one defence the README
-# credits, rebuilds, runs the tests, and restores the file. Every mutant must
+# Mutation check: each `run` line deletes or weakens one guard listed in the
+# README under "What the mutation check covers", rebuilds, runs the tests,
+# and restores the file. Every mutant must
 # be "killed" (a test fails, or the run exceeds 10 minutes). A mutant that
 # does not compile, or a pattern that does not match the source exactly
 # once, counts as a failure too. Needs python3 (installed with Xcode or the
 # Command Line Tools, which swift needs anyway), perl and rsync.
-# Exit code = number of mutants that were not killed, so CI enforces it.
+# Exit code = number of mutants that were not killed, so CI enforces it;
+# 255 if the setup or the unmutated baseline fails (then nothing is counted).
 #
 # Every mutant is applied to a temporary copy of the package, never to the
 # working tree, so an interrupted run (even SIGKILL) or a concurrent
 # `git add` cannot capture a mutant.
 set -u
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="$(mktemp -d)"
-rsync -a --exclude .build --exclude .git --exclude .swiftpm "$ROOT/" "$WORK/"
-cd "$WORK"
-SURVIVORS=0
-BACKUP="$(mktemp)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)" || { echo "cannot find the package root"; exit 255; }
+WORK="$(mktemp -d)" || { echo "mktemp -d failed"; exit 255; }
+[ -n "$WORK" ] && [ -d "$WORK" ] || { echo "no temporary directory"; exit 255; }
+BACKUP=""
 CURRENT=""
-# Restore the mutated file even if the script is interrupted.
+# Restore the mutated file and remove the copy even if the script is
+# interrupted (installed before the copy is made).
 restore() { if [ -n "$CURRENT" ]; then cp "$BACKUP" "$CURRENT"; CURRENT=""; fi; }
-trap 'restore; rm -f "$BACKUP"; rm -rf "$WORK"' EXIT
+trap 'restore; [ -n "$BACKUP" ] && rm -f "$BACKUP"; rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+rsync -a --exclude .build --exclude .git --exclude .swiftpm "$ROOT/" "$WORK/" || { echo "copying the package failed (is rsync installed?)"; exit 255; }
+cd "$WORK" || { echo "cannot enter $WORK"; exit 255; }
+[ "$(pwd -P)" != "$ROOT" ] || { echo "refusing to mutate the working tree"; exit 255; }
+BACKUP="$(mktemp)" || { echo "mktemp failed"; exit 255; }
+SURVIVORS=0
+# Baseline: the unmutated copy must build and pass, or "killed" means nothing.
+if ! swift build --build-tests > /dev/null 2>&1 || ! perl -e 'alarm shift; exec @ARGV' 600 swift test --skip-build > /dev/null 2>&1; then
+  echo "baseline failed: the unmutated package does not build or its tests fail"; exit 255
+fi
+echo "baseline: ok"
 S=Sources/MachineSpeedContainment
 run() {
   local name=$1 file=$2 old=$3 new=$4

@@ -170,6 +170,38 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertTrue(revoked)
     }
 
+    /// A refresh token two rotations old is reuse, and revokes before any
+    /// proof is looked at (here the proof is not even a JWT).
+    func testOlderRetiredRefreshTokenRevokesBeforeAnyProofCheck() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let first = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        _ = try await edge.refresh(refreshToken: first.refreshToken, proof: try refreshProof())
+        do {
+            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof")
+            XCTFail("an older retired token must revoke")
+        } catch let EdgeError.revoked(order) {
+            XCTAssertEqual(order.order.reason, "refresh_token_reuse")
+        }
+    }
+
+    /// Once its retry window has closed, the previous refresh token revokes
+    /// before any proof is looked at, too.
+    func testPreviousTokenAfterTheRetryWindowRevokesBeforeAnyProofCheck() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let rotated = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        let used = try await call(edge, MachineSpeedDrill.profile, rotated)
+        XCTAssertEqual(used, .ok)
+        clock.advance(byMillis: 30_001)
+        do {
+            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof")
+            XCTFail("reuse after the retry window must revoke")
+        } catch let EdgeError.revoked(order) {
+            XCTAssertEqual(order.order.reason, "refresh_token_reuse")
+        }
+    }
+
     /// A lost response followed by a retry with the same key is not theft:
     /// within the grace window it gets the same rotated grant back.
     func testRetryWithThePreviousTokenInsideTheGraceWindowIsIdempotent() async throws {
