@@ -37,14 +37,12 @@ public actor EdgeGuard {
         /// beyond it ends that principal's oldest live session, so one
         /// account cannot fill the session table.
         public var maxSessionsPerPrincipal: Int
-        /// The previous refresh token stays acceptable, from the bound key
-        /// only, until the rotated grant is first used for a request, and in
-        /// any case for at least this long after the rotation. Such a retry
-        /// gets the same rotated grant back. Covers a lost response for as
-        /// long as the refresh window is open (after that the retry gets
-        /// `.unknownRefreshToken` and the device signs in again); reuse after
-        /// the rotation was used and this period ended, or from another key,
-        /// revokes.
+        /// The previous refresh token stays acceptable as a retry, from the
+        /// bound key only, until the rotated grant is first used for a
+        /// request, and in any case for at least this long after the
+        /// rotation; such a retry gets the current grant again. This applies
+        /// only to an unrevoked session while its refresh window is open;
+        /// see `refresh(refreshToken:proof:)` for every case.
         public var refreshGraceMillis: Int64
         /// A stored order older than this is re-signed with a fresh
         /// `issuedAtMillis` (same sequence) before it is served on the pull
@@ -267,20 +265,21 @@ public actor EdgeGuard {
         return grant(for: session)
     }
 
-    /// Refresh with rotation and reuse detection.
-    ///
-    /// Presenting the *previous* refresh token with a proof from the bound
-    /// key is treated as a retry after a lost response, and gets the current
-    /// rotated grant back, until the rotated grant is first used for a
-    /// request, and in any case for `refreshGraceMillis` after the rotation.
-    /// While the refresh window is open, any other of the last
-    /// `retiredRefreshTokensKept` (8) retired tokens, the previous one from
-    /// another key, or the previous one after the rotation was used *and*
-    /// the grace window ended, revokes the session (the first and last of
-    /// these without looking at the proof): either a thief or the device is
-    /// replaying, and the edge cannot tell which. Once the refresh window
-    /// has closed, every refresh, retries included, is refused with
-    /// `.unknownRefreshToken`, as is a retired token older than those kept.
+    /// Refresh with rotation and reuse detection. In order (the README's
+    /// "Refresh rules, exactly" table states the same):
+    /// 1. Unknown token (never issued, pruned, or a retired token older than
+    ///    the last `retiredRefreshTokensKept`): `.unknownRefreshToken`.
+    /// 2. Token of a revoked session still kept: `.revoked` with the
+    ///    session's newest order.
+    /// 3. Refresh window closed: `.unknownRefreshToken`, retries included.
+    /// 4. The previous token while its retry window is open (rotated grant
+    ///    not yet used, or within `refreshGraceMillis`): a valid bound-key
+    ///    proof gets the current grant again; a validly signed proof from
+    ///    another key revokes; any other proof failure is refused.
+    /// 5. Any other retired token: revokes without looking at the proof.
+    /// 6. The current token: rotates on a valid bound-key proof; a proof
+    ///    from another key counts toward `stolenTokenThreshold`; other
+    ///    failures are refused.
     public func refresh(refreshToken: String, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard let id = sessionByRefreshToken[refreshToken], var session = sessions[id] else {

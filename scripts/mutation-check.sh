@@ -39,28 +39,35 @@ SURVIVORS=0
 # Runs the tests with a 10-minute limit. The test run gets its own process
 # group, and on timeout the whole group is killed, so a hung xctest child is
 # not left running while later mutants build. Exit 142 means timed out.
+# Ctrl-C or TERM kills the test group too, before the script removes the copy.
 run_tests() {
   perl -e '
     my $limit = shift;
     my $pid = fork // die "fork: $!";
     if ($pid == 0) { setpgrp(0, 0); exec @ARGV or exit 127; }
     local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid($pid, 0); exit 142; };
+    local $SIG{INT}  = sub { kill "KILL", -$pid; waitpid($pid, 0); exit 130; };
+    local $SIG{TERM} = sub { kill "KILL", -$pid; waitpid($pid, 0); exit 143; };
     alarm $limit;
     waitpid($pid, 0);
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-  ' 600 swift test --skip-build > /dev/null 2>&1
+  ' 600 swift test --skip-build > "${1:-/dev/null}" 2>&1
 }
 # Baseline: the unmutated copy must build and pass, or "killed" means nothing.
-if ! swift build --build-tests > /dev/null 2>&1 || ! run_tests; then
-  echo "baseline failed: the unmutated package does not build or its tests fail"; exit 255
+if ! swift build --build-tests > baseline-build.log 2>&1; then
+  echo "baseline failed: the unmutated package does not build"; tail -n 60 baseline-build.log; exit 255
 fi
+if ! run_tests baseline-test.log; then
+  echo "baseline failed: the unmutated tests fail"; grep -E "error|failed|Executed" baseline-test.log | tail -n 40; exit 255
+fi
+rm -f baseline-build.log baseline-test.log
 echo "baseline: ok"
 S=Sources/MachineSpeedContainment
 run() {
   local name=$1 file=$2 old=$3 new=$4
   cp "$file" "$BACKUP"
   CURRENT="$file"
-  if ! python3 -c "import sys;p=sys.argv[1];s=open(p).read();o=sys.argv[2];n=sys.argv[3];assert s.count(o)==1;open(p,'w').write(s.replace(o,n,1))" "$file" "$old" "$new" 2>/dev/null; then
+  if ! python3 -I -c "import sys;p=sys.argv[1];s=open(p).read();o=sys.argv[2];n=sys.argv[3];sys.exit(1) if s.count(o)!=1 else open(p,'w').write(s.replace(o,n,1))" "$file" "$old" "$new" 2>/dev/null; then
     echo "$name: PATTERN MISSING"; SURVIVORS=$((SURVIVORS+1)); restore; return
   fi
   if ! swift build --build-tests > /dev/null 2>&1; then
