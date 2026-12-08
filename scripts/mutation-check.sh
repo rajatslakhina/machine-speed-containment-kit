@@ -4,16 +4,23 @@
 # be "killed" (a test fails, or the run exceeds 10 minutes). A mutant that
 # does not compile, or a pattern that does not match the source exactly
 # once, counts as a failure too. Needs python3 (installed with Xcode or the
-# Command Line Tools, which swift needs anyway) and perl.
+# Command Line Tools, which swift needs anyway), perl and rsync.
 # Exit code = number of mutants that were not killed, so CI enforces it.
+#
+# Every mutant is applied to a temporary copy of the package, never to the
+# working tree, so an interrupted run (even SIGKILL) or a concurrent
+# `git add` cannot capture a mutant.
 set -u
-cd "$(dirname "$0")/.."
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="$(mktemp -d)"
+rsync -a --exclude .build --exclude .git --exclude .swiftpm "$ROOT/" "$WORK/"
+cd "$WORK"
 SURVIVORS=0
 BACKUP="$(mktemp)"
 CURRENT=""
 # Restore the mutated file even if the script is interrupted.
 restore() { if [ -n "$CURRENT" ]; then cp "$BACKUP" "$CURRENT"; CURRENT=""; fi; }
-trap 'restore; rm -f "$BACKUP"' EXIT
+trap 'restore; rm -f "$BACKUP"; rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 S=Sources/MachineSpeedContainment

@@ -63,7 +63,8 @@ public struct DPoPVerifier: ProofVerifying {
         public var maxTrackedKeys: Int
         /// Upper bound on live remembered proofs per key. Must allow at
         /// least the requests a key may legitimately send within
-        /// `maxAgeMillis` (`EdgeGuard` raises it to fit its velocity policy).
+        /// `maxAgeMillis + maxSkewMillis`, the window a proof stays
+        /// acceptable (`EdgeGuard` raises it to fit its velocity policy).
         public var maxEntriesPerKey: Int
         /// Upper bound on the size of a proof, to cap parsing cost.
         public var maxProofBytes: Int

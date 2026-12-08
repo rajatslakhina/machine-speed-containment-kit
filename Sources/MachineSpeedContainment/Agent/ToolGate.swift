@@ -29,9 +29,11 @@ public typealias ToolHandler = @Sendable (ToolCall) async throws -> String
 /// Runs an in-app agent's tool calls through containment, provenance and
 /// velocity checks.
 ///
-/// **Reentrancy.** `run` suspends twice: reading containment state, and
-/// waiting for the user's approval (which can take minutes). After the
-/// approval returns, the gate checks the controller's transition counter
+/// **Reentrancy.** `run` suspends while reading containment state and while
+/// waiting for the user's approval (which can take minutes), and then
+/// re-reads the state; nothing suspends between that last check and the
+/// handler starting (the handler itself may suspend). After the approval
+/// returns, the gate checks the controller's transition counter
 /// and the turn's untrusted-ingest counter. If containment changed at all
 /// while the sheet was open (even contained and back to normal), or the
 /// turn took in any new untrusted content (even from a source that already
