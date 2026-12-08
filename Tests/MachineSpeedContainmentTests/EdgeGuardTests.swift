@@ -177,12 +177,18 @@ final class EdgeGuardTests: XCTestCase {
         let grant = try await signIn(edge)
         let first = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
         _ = try await edge.refresh(refreshToken: first.refreshToken, proof: try refreshProof())
+        // Collected as a Result: a typed `catch let EdgeError.revoked` here
+        // crashes the Swift 6.3 compiler used by CI.
+        let outcome: Result<TokenGrant, EdgeError>
         do {
-            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof")
-            XCTFail("an older retired token must revoke")
-        } catch let EdgeError.revoked(order) {
-            XCTAssertEqual(order.order.reason, "refresh_token_reuse")
+            outcome = .success(try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof"))
+        } catch {
+            outcome = .failure(error)
         }
+        guard case let .failure(.revoked(order)) = outcome else {
+            return XCTFail("an older retired token must revoke, got \(outcome)")
+        }
+        XCTAssertEqual(order.order.reason, "refresh_token_reuse")
     }
 
     /// Once its retry window has closed, the previous refresh token revokes
@@ -194,12 +200,18 @@ final class EdgeGuardTests: XCTestCase {
         let used = try await call(edge, MachineSpeedDrill.profile, rotated)
         XCTAssertEqual(used, .ok)
         clock.advance(byMillis: 30_001)
+        // Collected as a Result: a typed `catch let EdgeError.revoked` here
+        // crashes the Swift 6.3 compiler used by CI.
+        let outcome: Result<TokenGrant, EdgeError>
         do {
-            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof")
-            XCTFail("reuse after the retry window must revoke")
-        } catch let EdgeError.revoked(order) {
-            XCTAssertEqual(order.order.reason, "refresh_token_reuse")
+            outcome = .success(try await edge.refresh(refreshToken: grant.refreshToken, proof: "not.a.proof"))
+        } catch {
+            outcome = .failure(error)
         }
+        guard case let .failure(.revoked(order)) = outcome else {
+            return XCTFail("reuse after the retry window must revoke, got \(outcome)")
+        }
+        XCTAssertEqual(order.order.reason, "refresh_token_reuse")
     }
 
     /// A lost response followed by a retry with the same key is not theft:
