@@ -70,6 +70,7 @@ run edge-keys-count-sign-ins $S/Edge/EdgeGuard.swift 'let keys = Saturating.add(
 run edge-trip-principal   $S/Edge/EdgeGuard.swift 'revoke(sessionID: other, reason: "velocity_trip")' '_ = other'
 run edge-principal-cap    $S/Edge/EdgeGuard.swift 'removeSession(oldest.id)' '_ = oldest'
 run edge-principal-hold   $S/Edge/EdgeGuard.swift 'if let held = heldOrder(principal: principal) { throw .revoked(held) }' ''
+run edge-held-newest      $S/Edge/EdgeGuard.swift 'guard let newest = held.max(by: { $0.issueNumber < $1.issueNumber }) else { return nil }' 'guard let newest = held.min(by: { $0.issueNumber < $1.issueNumber }) else { return nil }'
 run edge-release-principal $S/Edge/EdgeGuard.swift 'for id in (sessionsByPrincipal[target.principal] ?? []).sorted() {' 'for id in [sessionID] {'
 run edge-retry-window     $S/Edge/EdgeGuard.swift 'guard now < Saturating.add(session.accessExpiresAt, configuration.refreshWindowMillis) else {
             throw .unknownRefreshToken' 'guard true else {

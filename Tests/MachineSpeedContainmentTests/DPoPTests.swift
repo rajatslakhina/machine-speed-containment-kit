@@ -239,9 +239,8 @@ final class DPoPTests: XCTestCase {
         XCTAssertFalse(publicKey.isValidSignature(signature, for: Data("other".utf8)))
     }
 
-    /// Where the machine can make a Secure Enclave key, proofs it signs
-    /// must verify like any other; where it can't, `.requireHardware` must
-    /// throw rather than silently fall back.
+    /// A Secure Enclave key restored from its persisted `dataRepresentation`
+    /// is the same key (same public JWK); bytes that are not a key are refused.
     func testSecureEnclaveKeySurvivesARoundTripThroughItsDataRepresentation() throws {
         guard SecureEnclave.isAvailable, let original = try? SecureEnclaveProofKey() else {
             throw XCTSkip("no Secure Enclave key can be made on this machine")
@@ -278,6 +277,9 @@ final class DPoPTests: XCTestCase {
         }
     }
 
+    /// Where the machine can make a Secure Enclave key, proofs it signs
+    /// must verify like any other; where it can't, `.requireHardware` must
+    /// throw rather than silently fall back.
     func testSecureEnclaveKeySignsVerifiableProofsOrRequireHardwareThrows() throws {
         guard SecureEnclave.isAvailable, let enclaveKey = try? SecureEnclaveProofKey() else {
             XCTAssertThrowsError(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware))

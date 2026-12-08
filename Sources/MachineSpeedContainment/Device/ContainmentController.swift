@@ -181,8 +181,10 @@ public actor ContainmentController {
     /// the signature, age and skew the same way, then binds the order's
     /// session, moves to `.contained` (agent tools quarantined, network
     /// features off) and wipes. The release push for that session then
-    /// verifies and moves the device to `.awaitingSignIn`, as it would
-    /// have without the relaunch.
+    /// verifies and moves the device to `.awaitingSignIn`. The session the
+    /// edge names may be another device's (it cannot tell which one this
+    /// device held), so the push transport must deliver every order to all
+    /// of the principal's devices (`EdgeGuard.drainPushDeliveries()`).
     ///
     /// Only a contain order is adopted; a release order goes to
     /// `apply(_:)`. Already contained: no change. If another session was

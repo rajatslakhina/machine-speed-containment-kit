@@ -87,7 +87,13 @@ public enum GateDecision: Hashable, Sendable {
 }
 
 /// Decides one call from the tool's declared effect, the turn's taint and
-/// the containment state. Pure, so it can be tested exhaustively and
+/// the containment state.
+///
+/// **Requirement: `decide` must be a pure function of its arguments** (no
+/// clock, no stored state). `ToolGate` relies on this: after an approval it
+/// voids the "yes" when the containment state or the turn's untrusted input
+/// moved, and otherwise does not ask the policy again, because the answer
+/// could not differ. Purity also lets a policy be tested exhaustively and
 /// swapped for a deliberately broken one to prove the drill would notice.
 public protocol ToolPolicy: Sendable {
     func decide(_ spec: ToolSpec, taint: Set<UntrustedSource>, state: ContainmentState) -> GateDecision

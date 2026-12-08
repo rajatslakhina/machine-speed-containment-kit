@@ -96,3 +96,15 @@ public enum EdgeError: Error, Equatable, Sendable {
     /// The edge could not create a signed order (should not happen).
     case revocationFailed
 }
+
+/// A containment order and the principal it belongs to, for the push
+/// transport: deliver it to every device of that principal.
+public struct PushDelivery: Sendable, Equatable {
+    public let principal: String
+    public let order: SignedContainmentOrder
+
+    public init(principal: String, order: SignedContainmentOrder) {
+        self.principal = principal
+        self.order = order
+    }
+}

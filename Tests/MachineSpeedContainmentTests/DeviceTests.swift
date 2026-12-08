@@ -135,6 +135,52 @@ final class ContainmentControllerTests: XCTestCase {
         XCTAssertEqual(outcome, .signedIn)
     }
 
+    /// Two revoked sessions: the edge names the newest, which here is the
+    /// other device's. The relaunched phone adopts it, rejects the release
+    /// for its own old session, and leaves containment only because the
+    /// pushes fan out to every device of the principal.
+    func testAdoptedOtherDeviceSessionIsReleasedThroughPrincipalFanOut() async throws {
+        let world = try await DrillWorld.make(.hardened)  // the phone's original session: world.grant
+        let otherKey = try SoftwareProofKey()
+        let otherProof = try DPoPProofBuilder.make(key: otherKey, method: "POST", url: MachineSpeedDrill.tokenURL,
+                                                   accessToken: nil, clock: world.clock)
+        let other = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"], proof: otherProof)
+        _ = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "velocity_trip")
+        _ = await world.edge.revoke(sessionID: other.sessionID, reason: "velocity_trip")
+        _ = await world.edge.drainPushDeliveries()
+        // The relaunched phone: a fresh vault and controller, nothing bound.
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: InProcessTokenRefresher(edge: world.edge),
+                                    clock: world.clock, tokenURL: MachineSpeedDrill.tokenURL)
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: world.edge.orderVerificationKey))
+        let controller = ContainmentController(vault: vault, verifier: verifier, clock: world.clock)
+        let held: SignedContainmentOrder
+        do {
+            _ = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"],
+                                                  proof: try await vault.signInProof())
+            return XCTFail("sign-in must be refused while the principal is contained")
+        } catch let EdgeError.revoked(order) {
+            held = order
+        }
+        XCTAssertEqual(held.order.sessionID, other.sessionID, "the edge names the newest held session")
+        let adopted = await controller.applyRefusedSignIn(held)
+        guard case .applied(.contained) = adopted else { return XCTFail("\(adopted)") }
+
+        _ = await world.edge.release(sessionID: world.grant.sessionID)  // review of the phone's own session
+        let deliveries = await world.edge.drainPushDeliveries()
+        XCTAssertEqual(Set(deliveries.map(\.principal)), ["user-42"])
+        XCTAssertEqual(Set(deliveries.map(\.order.order.sessionID)), [world.grant.sessionID, other.sessionID])
+        let own = try XCTUnwrap(deliveries.first { $0.order.order.sessionID == world.grant.sessionID })
+        let ownOutcome = await controller.apply(own.order)
+        XCTAssertEqual(ownOutcome, .rejected(.wrongSession), "its own old session's release alone does not help")
+        for delivery in deliveries where delivery.principal == "user-42" { _ = await controller.apply(delivery.order) }
+        let state = await controller.state
+        XCTAssertEqual(state, .awaitingSignIn)
+        let grant = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"],
+                                                      proof: try await vault.signInProof())
+        let outcome = await controller.signInWithOutcome(grant)
+        XCTAssertEqual(outcome, .signedIn)
+    }
+
     func testRefusedSignInOrderMustVerify() async throws {
         let world = try await DrillWorld.make(.hardened)
         let orderValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")

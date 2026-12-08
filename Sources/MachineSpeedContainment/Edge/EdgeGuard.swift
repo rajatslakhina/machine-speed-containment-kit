@@ -173,7 +173,7 @@ public actor EdgeGuard {
     private var sessionByRefreshToken: [String: String] = [:]
     private var sessionsByPrincipal: [String: Set<String>] = [:]
     private var issueCounter: UInt64 = 0
-    private var pushOutbox: [SignedContainmentOrder] = []
+    private var pushOutbox: [PushDelivery] = []
 
     static let retiredRefreshTokensKept = 8
     static let pushOutboxCapacity = 1_000
@@ -211,9 +211,11 @@ public actor EdgeGuard {
     /// in memory, so this server-side hold is what stops a force-quit and
     /// relaunch from walking out of containment. The app hands the order to
     /// `ContainmentController.applyRefusedSignIn(_:)`, which puts the
-    /// relaunched device back in `.contained` so the release push for that
-    /// session lands. `release(sessionID:)` lifts the hold for the whole
-    /// principal.
+    /// relaunched device back in `.contained`. The order is that of the
+    /// principal's newest held session, which may belong to another device,
+    /// so pushes must fan out to every device of the principal
+    /// (`drainPushDeliveries()`). `release(sessionID:)` lifts the hold for
+    /// the whole principal.
     public func issueSession(principal: String, scopes: Set<Scope>, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }
@@ -383,7 +385,7 @@ public actor EdgeGuard {
         session.revocation = order
         session.latestOrder = order
         sessions[sessionID] = session
-        enqueuePush(order)
+        enqueuePush(order, principal: session.principal)
         return order
     }
 
@@ -408,15 +410,30 @@ public actor EdgeGuard {
             guard let order = makeOrder(.release, session: &session, reason: reason) else { continue }
             session.latestOrder = order
             sessions[id] = session
-            enqueuePush(order)
+            enqueuePush(order, principal: session.principal)
             if id == sessionID { result = order }
         }
         return result
     }
 
     /// Orders waiting for silent-push delivery. Draining hands them to the
-    /// push transport (APNs in production, the drill in tests).
+    /// push transport (APNs in production, the drill in tests). Same queue
+    /// as `drainPushDeliveries()`, without the addressing.
     public func drainPushOutbox() -> [SignedContainmentOrder] {
+        drainPushDeliveries().map(\.order)
+    }
+
+    /// Orders waiting for silent-push delivery, each with the principal it
+    /// belongs to.
+    ///
+    /// **Address pushes to the principal, not the session.** Deliver every
+    /// order to all of the principal's devices. A device that relaunched
+    /// while contained adopts whichever revoked session the edge named in
+    /// the refused sign-in (`ContainmentController.applyRefusedSignIn(_:)`),
+    /// which may be another device's session; only fan-out guarantees that
+    /// session's release reaches it. Fan-out is safe: a controller rejects
+    /// every order for a session it is not bound to (`.wrongSession`).
+    public func drainPushDeliveries() -> [PushDelivery] {
         defer { pushOutbox.removeAll() }
         return pushOutbox
     }
@@ -444,9 +461,9 @@ public actor EdgeGuard {
         return signed
     }
 
-    private func enqueuePush(_ order: SignedContainmentOrder) {
+    private func enqueuePush(_ order: SignedContainmentOrder, principal: String) {
         if pushOutbox.count >= Self.pushOutboxCapacity { pushOutbox.removeFirst() }
-        pushOutbox.append(order)
+        pushOutbox.append(PushDelivery(principal: principal, order: order))
     }
 
     private func noteWrongKeyProof(sessionID: String) -> SignedContainmentOrder? {
@@ -477,16 +494,17 @@ public actor EdgeGuard {
         return revoke(sessionID: sessionID, reason: "velocity_trip")
     }
 
-    /// The contain order of any session of `principal` that is revoked and
-    /// not released, or nil.
+    /// The contain order of the principal's most recently issued session
+    /// that is revoked and not released, or nil. Deterministic, but the edge
+    /// cannot know which of those sessions the signing-in device held, so
+    /// releases must reach all of the principal's devices (see
+    /// `drainPushDeliveries()`).
     private func heldOrder(principal: String) -> SignedContainmentOrder? {
-        for id in sessionsByPrincipal[principal] ?? [] {
-            guard let session = sessions[id], session.revocation != nil,
-                  session.latestOrder?.order.action == .contain
-            else { continue }
-            return servedOrder(sessionID: id)
+        let held = (sessionsByPrincipal[principal] ?? []).compactMap { sessions[$0] }.filter {
+            $0.revocation != nil && $0.latestOrder?.order.action == .contain
         }
-        return nil
+        guard let newest = held.max(by: { $0.issueNumber < $1.issueNumber }) else { return nil }
+        return servedOrder(sessionID: newest.id)
     }
 
     /// The session's newest order, re-signed with a fresh `issuedAtMillis`
