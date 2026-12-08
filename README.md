@@ -78,7 +78,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 
 **Proof is checked before velocity.** `EdgeGuard` verifies the proof before it spends any velocity budget. Otherwise a thief holding only the token could drain the victim's budget, or trip the victim's containment, with unsigned noise. `testUnsignedNoiseDoesNotDrainVelocityBudget` sends 100 bad proofs and then a good one, and a mutation that adds a velocity charge before the proof check shows the test notices.
 
-**A stolen token is evidence, not noise.** Validly signed proofs from the *wrong* key mean the token has left the device. After `stolenTokenThreshold` (default 3) the edge revokes the session. The flip side, stated plainly: someone who steals a token can force that session to be revoked. That is the right outcome for a leaked credential, but it is a deliberate choice.
+**A stolen token is evidence, not noise.** Validly signed proofs from the *wrong* key mean the token has left the device. After `stolenTokenThreshold` (default 3) the edge revokes the session. The flip side, stated plainly: someone who steals a token can force that session to be revoked (three wrong-key proofs with a leaked access token, or presenting any retired refresh token, which revokes before any proof is checked). Because containment holds sign-in per principal, a forced revocation also refuses **new sign-ins for the whole account, on every device, until a human review** releases it; the other devices' live sessions keep working. That is the right outcome for a leaked credential, but it is a deliberate choice.
 
 **Refresh rotation with reuse detection, without punishing honest retries.** Every refresh rotates the refresh token. If the response is lost (the network dropped, iOS suspended the app) the device retries with the token it still holds, possibly minutes later. That is not theft: until the rotated grant is first used for a request (and in any case for `refreshGraceMillis`, default 30 s), the *previous* token with a proof from the *bound* key gets the same rotated grant back. A retry whose proof merely fails (clock skew, say) is refused, not punished. Any older retired token, the previous token from another key, or the previous token after the rotated grant was used, revokes the session: outside an honest retry, holding a retired token means the credential leaked. With binding on, the thief's refresh is refused outright; reuse detection is the backstop (the naive drill shows it catching the theft only when the device next refreshes).
 
@@ -109,9 +109,9 @@ This package treats those as one system problem: credentials, edge policy, clien
 `EdgeGuard` is a reference. A real gateway needs to produce the same wire formats:
 
 - **DPoP proofs** are standard RFC 9449 (`typ: dpop+jwt`, `alg: ES256`, public JWK in the header; `jti`, `htm`, `htu` without query or fragment, `iat` in seconds, `ath`). Bind tokens to the RFC 7638 thumbprint of the proof key. `htu` is compared after a *partial* normalisation (scheme and host case, default port, query, fragment, userinfo); percent-encoding case and dot-segments must match as sent.
-- **Containment orders** are JSON-encoded `SignedContainmentOrder` values. The signature is a raw 64-byte ES256 `r || s` over the UTF-8 bytes `msc-order-v1|<action>|<sessionID>|<sequence>|<issuedAtMillis>|<reason>`. The app pins one or more raw 64-byte P-256 public keys (`OrderVerifier(pinnedPublicKeys:)`); pin the next key in a release before the server starts signing with it, to rotate without locking devices out.
+- **Containment orders** are JSON-encoded `SignedContainmentOrder` values: `{"order":{"action":"contain"|"release","sessionID":"…","sequence":1,"issuedAtMillis":1765000000000,"reason":"velocity_trip"},"signature":"<base64>"}`. The signature is a raw 64-byte ES256 `r || s` over the UTF-8 bytes `msc-order-v1|<action>|<sessionID>|<sequence>|<issuedAtMillis>|<reason>`, carried as **standard, padded base64** (Foundation's `JSONDecoder` default for `Data`), *not* the base64url used in JOSE. `testOrderWireFormatIsPinned` in `ExternalAPITests` pins this shape with a fixed vector. The app pins one or more raw 64-byte P-256 public keys (`OrderVerifier(pinnedPublicKeys:)`); pin the next key in a release before the server starts signing with it, to rotate without locking devices out.
 - **Silent pushes** go to every device of the order's principal (`drainPushDeliveries()` gives the principal with each order), not only to the device that held the session: a relaunched device may have adopted another of the principal's sessions.
-- **Grants** are JSON-encoded `TokenGrant` values (scopes as plain strings).
+- **Grants** are JSON-encoded `TokenGrant` values: `{"sessionID":"…","accessToken":"…","refreshToken":"…","accessExpiresAtMillis":1765000000000,"scopes":["profile:read"]}` (`ExternalAPITests` decodes exactly this).
 - **Your token client** implements `TokenRefreshing` and must throw `EdgeError.revoked(order)` when the server refuses a refresh with a containment order, so the order reaches the controller. `ExternalAPITests` (which imports the module without `@testable`) builds such a client against the public API.
 
 ## Honest limits
@@ -142,7 +142,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 ## Install
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.6.0")
+.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.6.1")
 ```
 
 ```swift
@@ -201,11 +201,4 @@ bash scripts/mutation-check.sh   # 58 mutants; needs python3 and perl (both ship
 
 ## Verification
 
-What was actually run, and what it showed (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):
-
-- **Clean build:** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
-- **Tests:** `swift test` runs **138 tests, 0 failures**.
-- **Mutation check:** `scripts/mutation-check.sh` builds and tests 58 mutants; **all 58 are killed** (a test fails for each).
-- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner: build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. All three were green on code commit 59614a9 (Actions run 48068521746). The CI log shows "Executed 138 tests, with 0 failures", 58 mutants "killed" and "survivors: 0". Two intermediate commits between v2.3.0 and v2.4.0 (40ed7fb, fe2a135) failed CI and were fixed in e76369d before v2.4.0 was tagged; the v2.5.0 release notes explain what failed.
-- **Simulator:** this package has no app of its own. The companion demo app (linked at the top) was built against a tagged release of this package resolved from GitHub, launched on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run.
-- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
+VERIFICATION_PLACEHOLDER

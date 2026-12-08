@@ -14,8 +14,9 @@ public enum ProtectedCallResult: Sendable, Equatable {
     case needsSignIn
     /// Not sent. The string says why, and not every reason is containment:
     /// - `"contained"` or `"awaiting sign-in"`: the controller's state;
-    /// - `"revoked: <reason>"`: the vault's credentials were wiped by a
-    ///   containment order;
+    /// - `"revoked: <reason>"`: the session is revoked (credentials already
+    ///   wiped, or the server refused a refresh with an order, which was
+    ///   handed to the controller; the controller wipes if it accepts it);
     /// - `"refresh failed; try again"`: a transient refresh failure (network,
     ///   clock skew, rate limit), not containment: retry;
     /// - `"the device key could not sign a proof"`: the proof key failed.

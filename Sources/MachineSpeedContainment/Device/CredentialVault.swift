@@ -16,9 +16,11 @@ public struct AuthorizedRequest: Sendable, Equatable {
 
 public enum VaultError: Error, Equatable, Sendable {
     case signedOut
-    /// Credentials were wiped by containment. Only a fresh sign-in recovers.
-    /// `order` is set when the server refused a refresh with a signed
-    /// order, so the caller can hand it to `ContainmentController`.
+    /// The session is revoked. With `order == nil` the vault's credentials
+    /// were wiped (by containment); only a fresh sign-in recovers. With
+    /// `order` set, the server refused a refresh with that signed order and
+    /// the vault has **not** wiped yet: hand the order to
+    /// `ContainmentController`, which changes state and then wipes.
     case revoked(reason: String, order: SignedContainmentOrder?)
     /// A transient refresh failure (network, server error). The grant is
     /// kept; try again.

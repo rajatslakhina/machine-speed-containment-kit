@@ -57,4 +57,20 @@ final class ExternalAPITests: XCTestCase {
         XCTAssertEqual(String(decoding: try JSONEncoder().encode(Scope("payments:write")), as: UTF8.self),
                        #""payments:write""#)
     }
+
+    /// The wire shape a gateway in another language must produce. The
+    /// signature is standard padded base64 (Foundation's `Data` default),
+    /// not base64url.
+    func testOrderWireFormatIsPinned() throws {
+        let json = #"{"order":{"action":"contain","issuedAtMillis":1765000000000,"reason":"velocity_trip","sequence":1,"sessionID":"s-1"},"signature":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="}"#
+        let decoded = try JSONDecoder().decode(SignedContainmentOrder.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.order, ContainmentOrder(action: .contain, sessionID: "s-1", sequence: 1,
+                                                       issuedAtMillis: 1_765_000_000_000, reason: "velocity_trip"))
+        XCTAssertEqual(decoded.signature, Data(0..<64))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        XCTAssertEqual(String(decoding: try encoder.encode(decoded), as: UTF8.self), json)
+        XCTAssertEqual(String(decoding: decoded.order.canonicalBytes, as: UTF8.self),
+                       "msc-order-v1|contain|s-1|1|1765000000000|velocity_trip")
+    }
 }

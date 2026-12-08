@@ -126,8 +126,9 @@ final class DPoPTests: XCTestCase {
     }
 
     /// A second spelling of the same key (spare base64url bits set) must
-    /// never count as a different key: either it is rejected, or it maps
-    /// to the canonical thumbprint.
+    /// never count as a different key: it must map to the canonical
+    /// thumbprint (Foundation decodes the respelling to the same key, and
+    /// the verifier re-encodes it canonically).
     func testNonCanonicalKeySpellingMapsToTheCanonicalThumbprint() throws {
         var verifier = DPoPVerifier()
         let jwk = key.publicJWK

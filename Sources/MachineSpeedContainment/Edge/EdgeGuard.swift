@@ -40,9 +40,11 @@ public actor EdgeGuard {
         /// The previous refresh token stays acceptable, from the bound key
         /// only, until the rotated grant is first used for a request, and in
         /// any case for at least this long after the rotation. Such a retry
-        /// gets the same rotated grant back. Covers a lost response however
-        /// long the phone was offline; reuse after that, or from another
-        /// key, revokes.
+        /// gets the same rotated grant back. Covers a lost response for as
+        /// long as the refresh window is open (after that the retry gets
+        /// `.unknownRefreshToken` and the device signs in again); reuse after
+        /// the rotation was used and this period ended, or from another key,
+        /// revokes.
         public var refreshGraceMillis: Int64
         /// A stored order older than this is re-signed with a fresh
         /// `issuedAtMillis` (same sequence) before it is served on the pull
@@ -265,12 +267,16 @@ public actor EdgeGuard {
 
     /// Refresh with rotation and reuse detection.
     ///
-    /// Presenting the *previous* refresh token within `refreshGraceMillis`
-    /// of the rotation, with a proof from the bound key, is treated as a
-    /// retry after a lost response: it gets the same rotated grant back.
-    /// Any other retired token, or the previous one from another key or
-    /// after the grace window, revokes the session: either a thief or the
-    /// device is replaying, and the edge cannot tell which.
+    /// Presenting the *previous* refresh token with a proof from the bound
+    /// key is treated as a retry after a lost response, and gets the current
+    /// rotated grant back, until the rotated grant is first used for a
+    /// request, and in any case for `refreshGraceMillis` after the rotation.
+    /// Any other retired token, the previous one from another key, or the
+    /// previous one after the rotation was used *and* the grace window
+    /// ended, revokes the session: either a thief or the device is
+    /// replaying, and the edge cannot tell which. Retries, like every
+    /// refresh, are refused with `.unknownRefreshToken` once the refresh
+    /// window has closed.
     public func refresh(refreshToken: String, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard let id = sessionByRefreshToken[refreshToken], var session = sessions[id] else {
