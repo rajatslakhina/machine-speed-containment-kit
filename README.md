@@ -14,7 +14,7 @@ This Swift package does all three, on the device and at its API edge, and it shi
 | 200 high-impact calls in 2 s from a compromised session | 200 accepted | **5** (the configured burst), then contained |
 | Prompt injection in an email asks the agent to forward the inbox and send money | the forward runs silently | **both stop at an approval sheet** |
 
-Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **58 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one of the defences this README credits, and fails unless a test catches every one. (Not every sentence below has its own mutant; the script lists exactly which defences do.)
+Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **57 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one of the defences this README credits, and fails unless a test catches every one. (Not every sentence below has its own mutant; the script lists exactly which defences do.)
 
 Demo app: (added after the companion repo is pushed — see below)
 
@@ -54,7 +54,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 │ ToolGate (actor) for the in-app agent      │
 │  • turn-scoped taint from tool provenance  │
 │  • writes after untrusted input → approval │
-│  • re-decides after the approval await     │
+│  • re-checks after the approval await      │
 │  • agent write velocity → restricted       │
 └────────────────────────────────────────────┘
 ```
@@ -88,7 +88,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 
 **Reentrancy is handled, not hoped away.** Every `await` inside an actor is a point where the world can change:
 - `CredentialVault` bumps a generation counter on every install, wipe or forget, and applies a refresh result only if that generation is still current *and* the vault still holds the grant the refresh started from. `testRevocationDuringRefreshIsNotUndoneByTheRefreshResult` holds a refresh open, revokes, then releases it. (The second condition, which stops a late waiter writing back a grant a newer refresh already rotated away, has no deterministic test: it needs a scheduling order a test cannot force.)
-- `ToolGate` checks the controller's transition counter and decides again after the approval sheet returns. If containment changed at all while the sheet was open (even contained and then back to normal), or the turn took in any new untrusted content (even more of a source that already tainted it), the stale "yes" is voided (`contextChangedDuringApproval`).
+- `ToolGate` checks the controller's transition counter and the turn's untrusted-ingest counter after the approval sheet returns. If containment changed at all while the sheet was open (even contained and then back to normal), or the turn took in any new untrusted content (even more of a source that already tainted it), the stale "yes" is voided (`contextChangedDuringApproval`).
 - `ProtectedClient` re-checks containment after the vault's refresh suspension (`testProtectedClientRechecksContainmentAfterRefresh`). A request that was in flight while a refresh or a new sign-in replaced its token gets `.unknownToken`; the client drops the grant only if it still holds that token, and otherwise retries once with the new one (`testRequestInFlightAcrossARefreshRetriesInsteadOfSigningOut`).
 - Every containment wipe is **scoped to the order's session**, so a wipe that the vault actor runs late (actors do not promise FIFO order) can never destroy a grant installed by a later sign-in (`testLateReleaseWipeDoesNotDestroyALaterSignIn`, `testContainDuringSignInLeavesTheRealVaultWipedEvenIfTheWipeRunsFirst`). Sign-ins are serialised: an overlapping one is refused.
 
@@ -195,7 +195,7 @@ await gate.register(ToolSpec(name: "transfer", effect: .write(.high), outputProv
 git clone https://github.com/rajatslakhina/machine-speed-containment-kit.git
 cd machine-speed-containment-kit
 swift test
-bash scripts/mutation-check.sh   # 58 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
+bash scripts/mutation-check.sh   # 57 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
 ```
 
 ## Verification

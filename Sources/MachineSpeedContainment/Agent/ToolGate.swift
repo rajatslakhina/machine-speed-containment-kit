@@ -32,10 +32,12 @@ public typealias ToolHandler = @Sendable (ToolCall) async throws -> String
 /// **Reentrancy.** `run` suspends twice: reading containment state, and
 /// waiting for the user's approval (which can take minutes). After the
 /// approval returns, the gate checks the controller's transition counter
-/// and decides again. If containment changed at all while the sheet was
-/// open (even contained and back to normal), or the turn took in any new
-/// untrusted content (even from a source that already tainted it), the
-/// stale "yes" does not carry over.
+/// and the turn's untrusted-ingest counter. If containment changed at all
+/// while the sheet was open (even contained and back to normal), or the
+/// turn took in any new untrusted content (even from a source that already
+/// tainted it), the stale "yes" does not carry over. With both counters
+/// unchanged, every input to the (pure) policy is unchanged, so deciding
+/// again would give the same answer.
 public actor ToolGate {
     public struct Configuration: Sendable {
         /// Agent writes that may *execute* (after any approval): burst and rate.
@@ -137,15 +139,14 @@ public actor ToolGate {
             let request = ApprovalRequest(turnID: turnID, call: call, spec: tool.spec, reasons: reasons)
             guard await approver.decide(request) else { return .denied(.approvalDenied) }
             approved = true
-            // The approval was for the world as it was. Decide again.
+            // The approval was for the world as it was: if anything the
+            // policy reads has moved since, the "yes" is void.
             let after = await controller.snapshot
             guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }
             guard let turnAfter = turns[turnID] else { return .denied(.unknownTurn) }
             guard turnAfter.untrustedIngests == turnBefore.untrustedIngests else {
                 return .denied(.contextChangedDuringApproval)
             }
-            let second = policy.decide(tool.spec, taint: turnAfter.taint, state: after.state)
-            guard second == first else { return .denied(.contextChangedDuringApproval) }
         }
 
         if tool.spec.effect.isWrite {

@@ -53,18 +53,8 @@ run edge-velocity-trip    $S/Edge/EdgeGuard.swift 'return revoke(sessionID: sess
 run edge-stolen-token     $S/Edge/EdgeGuard.swift 'return revoke(sessionID: sessionID, reason: "stolen_token_use")' 'return nil'
 run edge-refresh-reuse    $S/Edge/EdgeGuard.swift 'if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }' ''
 run edge-sign-in-limit    $S/Edge/EdgeGuard.swift 'guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }' ''
-run edge-newest-order     $S/Edge/EdgeGuard.swift 'session.latestOrder = order
-        sessions[sessionID] = session
-        enqueuePush(order)
-        return order
-    }
-
-    /// Orders waiting' 'sessions[sessionID] = session
-        enqueuePush(order)
-        return order
-    }
-
-    /// Orders waiting'
+run edge-newest-order     $S/Edge/EdgeGuard.swift '            session.latestOrder = order
+            sessions[id] = session' '            sessions[id] = session'
 run edge-order-resign     $S/Edge/EdgeGuard.swift 'guard now >= Saturating.add(stored.order.issuedAtMillis, configuration.orderRefreshAfterMillis) else {' 'guard false else {'
 run edge-refresh-grace    $S/Edge/EdgeGuard.swift 'case .valid:
                     return grant(for: session)' 'case .valid:
@@ -124,7 +114,6 @@ run client-recheck        $S/Device/ProtectedClient.swift '// the vault was refr
         if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }' '// the vault was refreshing.'
 
 # Agent tools (ToolGate)
-run gate-redecide         $S/Agent/ToolGate.swift 'guard second == first else { return .denied(.contextChangedDuringApproval) }' '_ = second'
 run gate-ingest-counter   $S/Agent/ToolGate.swift 'guard turnAfter.untrustedIngests == turnBefore.untrustedIngests else {' 'guard true else {'
 run gate-epoch            $S/Agent/ToolGate.swift 'guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }' ''
 run gate-taint-on-attempt $S/Agent/ToolGate.swift 'ingest(tool.spec.outputProvenance, into: turnID)
