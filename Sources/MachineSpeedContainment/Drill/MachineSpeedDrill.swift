@@ -35,15 +35,19 @@ public struct DrillResult: Sendable, Equatable, Identifiable {
     /// Calls that reached the user's approval sheet (prompt-injection
     /// scenario only; 0 elsewhere).
     public let approvalRequests: Int
+    /// Whether the legitimate device's own follow-up call succeeded
+    /// (refresh-theft scenario only; nil elsewhere).
+    public let deviceCallSucceeded: Bool?
     public let detail: String
 
     public init(scenario: DrillScenario, attempts: Int, attackerSuccesses: Int, containedVia: ContainedVia,
-                approvalRequests: Int = 0, detail: String) {
+                approvalRequests: Int = 0, deviceCallSucceeded: Bool? = nil, detail: String) {
         self.scenario = scenario
         self.attempts = attempts
         self.attackerSuccesses = attackerSuccesses
         self.containedVia = containedVia
         self.approvalRequests = approvalRequests
+        self.deviceCallSucceeded = deviceCallSucceeded
         self.detail = detail
     }
 
@@ -187,7 +191,8 @@ public enum MachineSpeedDrill {
                 : "The attacker minted fresh tokens and nothing noticed."
         }
         return DrillResult(scenario: .refreshTheft, attempts: 1, attackerSuccesses: accepted,
-                           containedVia: contained ? .refusedResponse : .notContained, detail: detail)
+                           containedVia: contained ? .refusedResponse : .notContained,
+                           deviceCallSucceeded: deviceCall == .ok, detail: detail)
     }
 
     private static func highImpactBurst(_ world: DrillWorld) async -> DrillResult {
@@ -199,7 +204,7 @@ public enum MachineSpeedDrill {
             switch await world.client.call(transfer) {
             case .ok: accepted += 1
             case .blockedLocally: blockedLocally += 1
-            case .refused: break
+            case .refused, .needsSignIn: break
             }
         }
         let contained = await isContained(world)

@@ -23,10 +23,9 @@ final class ProvenancePolicyTests: XCTestCase {
         XCTAssertEqual(policy.decide(write, taint: [], state: restricted), .deny(.restricted))
         XCTAssertEqual(policy.decide(pay, taint: [], state: restricted), .deny(.restricted))
 
-        for state in [ContainmentState.contained(reason: "x", sinceMillis: 0), .awaitingSignIn] {
-            for spec in [read, write, pay] {
-                XCTAssertEqual(policy.decide(spec, taint: [], state: state), .deny(.contained))
-            }
+        for spec in [read, write, pay] {
+            XCTAssertEqual(policy.decide(spec, taint: [], state: .contained(reason: "x", sinceMillis: 0)), .deny(.contained))
+            XCTAssertEqual(policy.decide(spec, taint: [], state: .awaitingSignIn), .deny(.notSignedIn))
         }
     }
 }
@@ -122,6 +121,31 @@ final class ToolGateTests: XCTestCase {
         XCTAssertEqual(outcome, .denied(.contextChangedDuringApproval))
     }
 
+    /// A→B→A: the device is contained, released and signed in again while
+    /// the sheet is open. The state is "normal" again, but the approval
+    /// was given in a different world and must not carry over.
+    func testContainAndRecoverDuringApprovalStillVoidsTheApproval() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let edge = world.edge
+        let controller = world.controller
+        let vault = world.vault
+        let sessionID = world.grant.sessionID
+        let approver = ScriptedApprover(answer: true) {
+            if let contain = await edge.revoke(sessionID: sessionID, reason: "manual") { _ = await controller.apply(contain) }
+            if let release = await edge.release(sessionID: sessionID) { _ = await controller.apply(release) }
+            if let proof = try? await vault.signInProof(),
+               let grant = try? await edge.issueSession(principal: "user-42", scopes: [], proof: proof) {
+                _ = await controller.signIn(grant)
+            }
+        }
+        let gate = await makeGate(world, approver: approver)
+        let turn = await gate.beginTurn()
+        let outcome = await gate.run(call("transfer"), in: turn)
+        let state = await world.controller.state
+        XCTAssertEqual(state, .normal, "precondition: the state really did come back")
+        XCTAssertEqual(outcome, .denied(.contextChangedDuringApproval))
+    }
+
     func testNewUntrustedInputDuringApprovalVoidsTheApproval() async throws {
         let world = try await DrillWorld.make(.hardened)
         let holder = GateHolder()
@@ -178,7 +202,7 @@ final class ToolGateTests: XCTestCase {
         let unknownTurn = await gate.run(call("add_note"), in: 9_999)
         XCTAssertEqual(unknownTurn, .denied(.unknownTurn))
         let failing = await gate.run(call("broken"), in: turn)
-        XCTAssertEqual(failing, .denied(.toolFailed))
+        XCTAssertEqual(failing, .failed(String(describing: CancellationError())))
         await gate.endTurn(turn)
         let ended = await gate.run(call("add_note"), in: turn)
         XCTAssertEqual(ended, .denied(.unknownTurn))

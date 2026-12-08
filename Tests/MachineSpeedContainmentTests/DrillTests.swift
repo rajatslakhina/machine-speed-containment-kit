@@ -18,6 +18,7 @@ final class DrillTests: XCTestCase {
         XCTAssertEqual(byScenario[.proofReplay]?.attackerSuccesses, 0)
         XCTAssertEqual(byScenario[.refreshTheft]?.attackerSuccesses, 0)
         XCTAssertEqual(byScenario[.refreshTheft]?.containedVia, .notContained, "a refused theft needs no containment")
+        XCTAssertEqual(byScenario[.refreshTheft]?.deviceCallSucceeded, true, "the real device kept working")
         XCTAssertEqual(byScenario[.highImpactBurst]?.attackerSuccesses, 5, "exactly the default high-impact burst capacity")
         XCTAssertEqual(byScenario[.highImpactBurst]?.containedVia, .refusedResponse)
         XCTAssertEqual(byScenario[.promptInjection]?.attackerSuccesses, 0)

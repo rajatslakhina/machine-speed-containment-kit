@@ -3,8 +3,9 @@ import Foundation
 
 /// An instruction from the server to one device session: contain now, or
 /// release after human review. Orders arrive two ways, a silent push (fast,
-/// best-effort) and in the body of any refused request (slower, but
-/// guaranteed on the device's next call), so both carry the same signed form.
+/// best-effort) and in the body of any refused request or refresh for that
+/// session (on the device's next authenticated call), so both carry the
+/// same signed form.
 public struct ContainmentOrder: Sendable, Equatable, Codable {
     public enum Action: String, Sendable, Codable {
         case contain
@@ -83,19 +84,34 @@ public enum OrderRejection: String, Error, Equatable, Sendable {
     case fromTheFuture
 }
 
-/// Checks an order against the server key the app shipped with.
+/// Checks an order against the server keys the app shipped with.
+///
+/// More than one key can be pinned, so the server can rotate its
+/// order-signing key: ship the next key in an app release before the
+/// server starts using it, then drop the old one a release later.
 public struct OrderVerifier: Sendable {
-    private let publicKey: P256.Signing.PublicKey
+    private let publicKeys: [P256.Signing.PublicKey]
     public let maxAgeMillis: Int64
     public let maxSkewMillis: Int64
 
-    /// - Parameter pinnedPublicKey: the raw P-256 public key of the server's
-    ///   order-signing key, compiled into the app.
-    public init?(pinnedPublicKey: Data, maxAgeMillis: Int64 = 86_400_000, maxSkewMillis: Int64 = 300_000) {
-        guard let key = try? P256.Signing.PublicKey(rawRepresentation: pinnedPublicKey) else { return nil }
-        publicKey = key
+    /// - Parameter pinnedPublicKeys: raw P-256 public keys (64 bytes each)
+    ///   of the server's order-signing keys, compiled into the app. Fails
+    ///   if the list is empty or any key is malformed.
+    public init?(pinnedPublicKeys: [Data], maxAgeMillis: Int64 = 86_400_000, maxSkewMillis: Int64 = 300_000) {
+        var keys: [P256.Signing.PublicKey] = []
+        for raw in pinnedPublicKeys {
+            guard let key = try? P256.Signing.PublicKey(rawRepresentation: raw) else { return nil }
+            keys.append(key)
+        }
+        guard !keys.isEmpty else { return nil }
+        publicKeys = keys
         self.maxAgeMillis = max(0, maxAgeMillis)
         self.maxSkewMillis = max(0, maxSkewMillis)
+    }
+
+    /// Convenience for a single pinned key.
+    public init?(pinnedPublicKey: Data, maxAgeMillis: Int64 = 86_400_000, maxSkewMillis: Int64 = 300_000) {
+        self.init(pinnedPublicKeys: [pinnedPublicKey], maxAgeMillis: maxAgeMillis, maxSkewMillis: maxSkewMillis)
     }
 
     public func check(
@@ -108,7 +124,9 @@ public struct OrderVerifier: Sendable {
         guard order.isWellFormed, signed.signature.count == 64,
               let signature = try? P256.Signing.ECDSASignature(rawRepresentation: signed.signature)
         else { return .malformed }
-        guard publicKey.isValidSignature(signature, for: order.canonicalBytes) else { return .badSignature }
+        guard publicKeys.contains(where: { $0.isValidSignature(signature, for: order.canonicalBytes) }) else {
+            return .badSignature
+        }
         guard let expectedSessionID, order.sessionID == expectedSessionID else { return .wrongSession }
         guard order.sequence > lastAppliedSequence else { return .staleSequence }
         guard order.issuedAtMillis >= Saturating.subtract(nowMillis, maxAgeMillis) else { return .tooOld }

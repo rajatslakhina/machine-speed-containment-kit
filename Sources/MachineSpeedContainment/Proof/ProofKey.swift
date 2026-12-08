@@ -37,6 +37,13 @@ public struct PublicJWK: Sendable, Equatable, Codable {
         return try? P256.Signing.PublicKey(x963Representation: x963)
     }
 
+    /// The JWK of a CryptoKit P-256 public key, for apps that implement
+    /// their own `ProofKey` (for example one restored from the Keychain).
+    public init?(p256 key: P256.Signing.PublicKey) {
+        guard let jwk = PublicJWK.from(key) else { return nil }
+        self = jwk
+    }
+
     static func from(_ key: P256.Signing.PublicKey) -> PublicJWK? {
         let x963 = key.x963Representation
         // Uncompressed SEC1 point: 0x04 || X (32 bytes) || Y (32 bytes).
@@ -61,6 +68,7 @@ public protocol ProofKey: Sendable {
 public enum ProofKeyError: Error, Equatable, Sendable {
     case hardwareUnavailable
     case keyGenerationFailed
+    case keyRestoreFailed
     case malformedPublicKey
 }
 
@@ -105,6 +113,25 @@ public struct SecureEnclaveProofKey: ProofKey {
         privateKey = key
         publicJWK = jwk
     }
+
+    /// Restores a key from `dataRepresentation`. The blob is an encrypted
+    /// handle that only this device's Secure Enclave can use, so it is safe
+    /// to keep in the Keychain; it is useless anywhere else.
+    public init(dataRepresentation: Data) throws {
+        guard SecureEnclave.isAvailable else { throw ProofKeyError.hardwareUnavailable }
+        let key: SecureEnclave.P256.Signing.PrivateKey
+        do {
+            key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: dataRepresentation)
+        } catch {
+            throw ProofKeyError.keyRestoreFailed
+        }
+        guard let jwk = PublicJWK.from(key.publicKey) else { throw ProofKeyError.malformedPublicKey }
+        privateKey = key
+        publicJWK = jwk
+    }
+
+    /// The enclave's opaque handle for this key, for persisting across launches.
+    public var dataRepresentation: Data { privateKey.dataRepresentation }
 
     public func sign(_ message: Data) throws -> Data {
         try privateKey.signature(for: message).rawRepresentation

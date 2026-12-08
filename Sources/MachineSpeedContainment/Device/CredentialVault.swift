@@ -20,9 +20,15 @@ public enum VaultError: Error, Equatable, Sendable {
     /// `order` is set when the server refused a refresh with a signed
     /// order, so the caller can hand it to `ContainmentController`.
     case revoked(reason: String, order: SignedContainmentOrder?)
+    /// A transient refresh failure (network, server error). The grant is
+    /// kept; try again.
     case refreshFailed
     case proofFailed
 }
+
+/// Internal: the grant changed under an in-flight refresh (a new sign-in);
+/// `authorize` simply starts over with the new grant.
+private struct GrantSuperseded: Error {}
 
 /// What `ContainmentController` needs from the credential holder: put a
 /// grant in, wipe everything. `CredentialVault` is the production one; the
@@ -67,6 +73,9 @@ public actor CredentialVault: CredentialStore {
     private var generation: UInt64 = 0
     private var refreshTask: Task<TokenGrant, any Error>?
     private var refreshTaskGeneration: UInt64 = 0
+    /// Callers currently suspended on a refresh. Internal, for tests that
+    /// must know every caller is waiting before letting the refresh finish.
+    private(set) var refreshWaiters = 0
 
     public init(key: any ProofKey, refresher: any TokenRefreshing, clock: any ContainmentClock,
                 tokenURL: String, refreshLeewayMillis: Int64 = 30_000) {
@@ -111,8 +120,21 @@ public actor CredentialVault: CredentialStore {
     /// Returns a token and a proof for `method` and `url`, refreshing first
     /// when the token is within the leeway of expiry. Concurrent callers
     /// share one refresh.
+    ///
+    /// Throws `.signedOut` when there is no grant or the server no longer
+    /// knows the refresh token (the grant is then dropped: sign in again).
     public func authorize(method: String, url: String) async throws -> AuthorizedRequest {
-        let current = try await validGrant()
+        var current: TokenGrant?
+        // A new sign-in during a refresh supersedes it; retry with the new
+        // grant (bounded: each retry needs another sign-in to land).
+        for _ in 0..<3 where current == nil {
+            do {
+                current = try await validGrant()
+            } catch is GrantSuperseded {
+                continue
+            }
+        }
+        guard let current else { throw VaultError.refreshFailed }
         do {
             let proof = try DPoPProofBuilder.make(key: key, method: method, url: url,
                                                   accessToken: current.accessToken, clock: clock)
@@ -158,15 +180,18 @@ public actor CredentialVault: CredentialStore {
         }
 
         let result: Result<TokenGrant, any Error>
+        refreshWaiters += 1
         do {
             result = .success(try await task.value)
         } catch {
             result = .failure(error)
         }
+        refreshWaiters -= 1
 
         // Suspension point above: re-check everything.
         guard generation == startedUnder else {
             if let revokedReason { throw VaultError.revoked(reason: revokedReason, order: nil) }
+            if grant != nil { throw GrantSuperseded() }
             throw VaultError.signedOut
         }
         if refreshTaskGeneration == startedUnder { refreshTask = nil }
@@ -178,6 +203,13 @@ public actor CredentialVault: CredentialStore {
             if case let EdgeError.revoked(order) = error {
                 // Not wiped here; see the type's doc comment.
                 throw VaultError.revoked(reason: order.order.reason, order: order)
+            }
+            if case EdgeError.unknownRefreshToken = error {
+                // The server has forgotten this session (expired or pruned).
+                // Not containment, just over: drop the grant.
+                generation &+= 1
+                grant = nil
+                throw VaultError.signedOut
             }
             throw VaultError.refreshFailed
         }

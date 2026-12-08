@@ -33,6 +33,19 @@ public actor EdgeGuard {
         /// revoked. A stolen token is evidence, not just noise.
         public var stolenTokenThreshold: Int
         public var maxSessions: Int
+        /// Live (unrevoked) sessions one principal may hold. Signing in
+        /// beyond it ends that principal's oldest live session, so one
+        /// account cannot fill the session table.
+        public var maxSessionsPerPrincipal: Int
+        /// How long after a rotation the previous refresh token is still
+        /// accepted, from the bound key only, and answered with the same
+        /// rotated grant. Covers a lost response and a retry; reuse outside
+        /// it, or from another key, revokes.
+        public var refreshGraceMillis: Int64
+        /// A stored order older than this is re-signed with a fresh
+        /// `issuedAtMillis` (same sequence) before it is served on the pull
+        /// path, so it never ages past the device's acceptance window.
+        public var orderRefreshAfterMillis: Int64
         /// Velocity budget for the token endpoint (sign-in). Sign-in proofs
         /// come from keys nobody has seen yet, so without a budget anyone
         /// could fill the sign-in replay cache and the session table.
@@ -49,6 +62,9 @@ public actor EdgeGuard {
             tripWindowMillis: Int64 = 10_000,
             stolenTokenThreshold: Int = 3,
             maxSessions: Int = 10_000,
+            maxSessionsPerPrincipal: Int = 5,
+            refreshGraceMillis: Int64 = 30_000,
+            orderRefreshAfterMillis: Int64 = 3_600_000,
             signInPolicy: VelocityLimiter<String>.Policy = .init(capacity: 20, refillPerSecond: 5),
             verifier: DPoPVerifier.Configuration = .init()
         ) {
@@ -61,19 +77,39 @@ public actor EdgeGuard {
             self.tripWindowMillis = max(1, tripWindowMillis)
             self.stolenTokenThreshold = max(1, stolenTokenThreshold)
             self.maxSessions = max(1, maxSessions)
+            self.maxSessionsPerPrincipal = max(1, maxSessionsPerPrincipal)
+            self.refreshGraceMillis = max(0, refreshGraceMillis)
+            self.orderRefreshAfterMillis = max(1, orderRefreshAfterMillis)
             self.signInPolicy = signInPolicy
             self.verifier = verifier
         }
 
         /// The same values passed back through `init`, so fields that were
         /// set to out-of-range values after construction are clamped again.
+        ///
+        /// It also couples the replay cache to the rest of the policy: each
+        /// key's cache must hold every proof the velocity budget allows
+        /// within the proof window, and the key table must hold every
+        /// session, or a well-behaved client would be refused.
         var clamped: Configuration {
-            Configuration(tokenURL: tokenURL, accessTokenTTLMillis: accessTokenTTLMillis,
-                          refreshWindowMillis: refreshWindowMillis,
-                          standardPolicy: standardPolicy.clamped, highImpactPolicy: highImpactPolicy.clamped,
-                          tripThreshold: tripThreshold, tripWindowMillis: tripWindowMillis,
-                          stolenTokenThreshold: stolenTokenThreshold, maxSessions: maxSessions,
-                          signInPolicy: signInPolicy.clamped, verifier: verifier.clamped)
+            var result = Configuration(
+                tokenURL: tokenURL, accessTokenTTLMillis: accessTokenTTLMillis,
+                refreshWindowMillis: refreshWindowMillis,
+                standardPolicy: standardPolicy.clamped, highImpactPolicy: highImpactPolicy.clamped,
+                tripThreshold: tripThreshold, tripWindowMillis: tripWindowMillis,
+                stolenTokenThreshold: stolenTokenThreshold, maxSessions: maxSessions,
+                maxSessionsPerPrincipal: maxSessionsPerPrincipal, refreshGraceMillis: refreshGraceMillis,
+                orderRefreshAfterMillis: orderRefreshAfterMillis,
+                signInPolicy: signInPolicy.clamped, verifier: verifier.clamped)
+            let std = result.standardPolicy
+            let high = result.highImpactPolicy
+            let windowSeconds = Saturating.add(Saturating.divide(result.verifier.maxAgeMillis, 1_000), 1)
+            let perWindow = Saturating.multiply(Saturating.add(std.refillPerSecond, high.refillPerSecond), windowSeconds)
+            let needed = Saturating.add(perWindow, Saturating.add(std.capacity, high.capacity))
+            result.verifier.maxEntriesPerKey = max(result.verifier.maxEntriesPerKey, Int(clamping: needed))
+            result.verifier.maxTrackedKeys = max(result.verifier.maxTrackedKeys,
+                                                 Int(clamping: Saturating.add(Int64(result.maxSessions), 1)))
+            return result
         }
     }
 
@@ -103,6 +139,12 @@ public actor EdgeGuard {
         var orderSequence: Int64
         var highImpactRefusals: [Int64]
         var wrongKeyProofs: Int
+        /// The token rotated away from most recently, and when, for the
+        /// retry grace window.
+        var previousRefreshToken: String?
+        var rotatedAt: Int64
+        /// Issue order, for evicting a principal's oldest session.
+        let issueNumber: UInt64
     }
 
     public let configuration: Configuration
@@ -119,6 +161,8 @@ public actor EdgeGuard {
     private var sessions: [String: Session] = [:]
     private var sessionByAccessToken: [String: String] = [:]
     private var sessionByRefreshToken: [String: String] = [:]
+    private var sessionsByPrincipal: [String: Set<String>] = [:]
+    private var issueCounter: UInt64 = 0
     private var pushOutbox: [SignedContainmentOrder] = []
 
     static let retiredRefreshTokensKept = 8
@@ -161,8 +205,15 @@ public actor EdgeGuard {
         case let .valid(value): thumbprint = value
         case let .rejected(reason): throw .invalidProof(reason)
         }
+        // One account may hold only so many live sessions: end its oldest.
+        let live = (sessionsByPrincipal[principal] ?? []).compactMap { sessions[$0] }.filter { $0.revocation == nil }
+        if live.count >= configuration.maxSessionsPerPrincipal,
+           let oldest = live.min(by: { $0.issueNumber < $1.issueNumber }) {
+            removeSession(oldest.id)
+        }
         if sessions.count >= configuration.maxSessions { pruneDeadSessions(now: now) }
         guard sessions.count < configuration.maxSessions else { throw .sessionTableFull }
+        issueCounter &+= 1  // ordering only; 2^64 sign-ins is unreachable
 
         let session = Session(
             id: "s-" + Self.randomToken(),
@@ -177,28 +228,46 @@ public actor EdgeGuard {
             latestOrder: nil,
             orderSequence: 0,
             highImpactRefusals: [],
-            wrongKeyProofs: 0
+            wrongKeyProofs: 0,
+            previousRefreshToken: nil,
+            rotatedAt: now,
+            issueNumber: issueCounter
         )
         sessions[session.id] = session
+        sessionsByPrincipal[principal, default: []].insert(session.id)
         sessionByAccessToken[session.accessToken] = session.id
         sessionByRefreshToken[session.refreshToken] = session.id
         return grant(for: session)
     }
 
-    /// Refresh with rotation and reuse detection. Presenting a retired
-    /// refresh token revokes the whole session: either the device or a
-    /// thief is replaying, and the edge cannot tell which.
+    /// Refresh with rotation and reuse detection.
+    ///
+    /// Presenting the *previous* refresh token within `refreshGraceMillis`
+    /// of the rotation, with a proof from the bound key, is treated as a
+    /// retry after a lost response: it gets the same rotated grant back.
+    /// Any other retired token, or the previous one from another key or
+    /// after the grace window, revokes the session: either a thief or the
+    /// device is replaying, and the edge cannot tell which.
     public func refresh(refreshToken: String, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard let id = sessionByRefreshToken[refreshToken], var session = sessions[id] else {
             throw .unknownRefreshToken
         }
-        if session.revocation != nil, let order = session.latestOrder { throw .revoked(order) }
+        if session.revocation != nil, let order = servedOrder(sessionID: id) { throw .revoked(order) }
 
-        // Reuse is checked before the proof on purpose: holding a retired
-        // refresh token at all means the credential leaked, whichever key
-        // signs the proof.
         guard refreshToken == session.refreshToken else {
+            // A retry of the last rotation, from the bound key, inside the
+            // grace window: answer idempotently with the current grant.
+            let isRecentPrevious = refreshToken == session.previousRefreshToken
+                && now <= Saturating.add(session.rotatedAt, configuration.refreshGraceMillis)
+            if isRecentPrevious,
+               case .valid = verifier.verify(proof, method: "POST", url: configuration.tokenURL, accessToken: nil,
+                                             boundThumbprint: session.thumbprint, nowMillis: now) {
+                return grant(for: session)
+            }
+            // Otherwise this is reuse. It is checked before (or regardless
+            // of) the proof: holding a retired refresh token outside a retry
+            // means the credential leaked, whichever key signs.
             if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }
             throw .revocationFailed
         }
@@ -214,6 +283,8 @@ public actor EdgeGuard {
         }
 
         sessionByAccessToken[session.accessToken] = nil
+        session.previousRefreshToken = session.refreshToken
+        session.rotatedAt = now
         session.retiredRefreshTokens.append(session.refreshToken)
         if session.retiredRefreshTokens.count > Self.retiredRefreshTokensKept,
            let dropped = session.retiredRefreshTokens.first {
@@ -236,7 +307,7 @@ public actor EdgeGuard {
         guard let id = sessionByAccessToken[accessToken], let session = sessions[id] else {
             return .unauthorized(.unknownToken)
         }
-        if session.revocation != nil, let order = session.latestOrder { return .revoked(order) }
+        if session.revocation != nil, let order = servedOrder(sessionID: id) { return .revoked(order) }
         guard now < session.accessExpiresAt else { return .unauthorized(.expiredToken) }
 
         let verdict = verifier.verify(proof, method: endpoint.method, url: endpoint.url,
@@ -346,22 +417,52 @@ public actor EdgeGuard {
         }
         sessions[sessionID] = session
         guard session.highImpactRefusals.count >= configuration.tripThreshold else { return nil }
+        // The velocity budget is per principal, so the trip is too: every
+        // live session of that principal is revoked, not just this one.
+        for other in sessionsByPrincipal[session.principal] ?? [] where other != sessionID {
+            revoke(sessionID: other, reason: "velocity_trip")
+        }
         return revoke(sessionID: sessionID, reason: "velocity_trip")
+    }
+
+    /// The session's newest order, re-signed with a fresh `issuedAtMillis`
+    /// (same sequence) once it is older than `orderRefreshAfterMillis`, so
+    /// a device that comes back days later still accepts it. Re-signing
+    /// happens at most once per interval per session, which bounds the
+    /// signing work a revoked token can cause.
+    private func servedOrder(sessionID: String) -> SignedContainmentOrder? {
+        guard var session = sessions[sessionID], let stored = session.latestOrder else { return nil }
+        let now = clock.nowMillis()
+        guard now >= Saturating.add(stored.order.issuedAtMillis, configuration.orderRefreshAfterMillis) else {
+            return stored
+        }
+        let refreshed = ContainmentOrder(action: stored.order.action, sessionID: stored.order.sessionID,
+                                         sequence: stored.order.sequence, issuedAtMillis: now,
+                                         reason: stored.order.reason)
+        guard let signed = signer.sign(refreshed) else { return stored }
+        session.latestOrder = signed
+        sessions[sessionID] = session
+        return signed
+    }
+
+    private func removeSession(_ id: String) {
+        guard let session = sessions.removeValue(forKey: id) else { return }
+        sessionByAccessToken[session.accessToken] = nil
+        sessionByRefreshToken[session.refreshToken] = nil
+        for retired in session.retiredRefreshTokens { sessionByRefreshToken[retired] = nil }
+        sessionsByPrincipal[session.principal]?.remove(id)
+        if sessionsByPrincipal[session.principal]?.isEmpty == true { sessionsByPrincipal[session.principal] = nil }
     }
 
     private func pruneDeadSessions(now: Int64) {
         // Revoked sessions are kept until the table fills, so their orders
         // can still be served on the pull path. Once pruned, the device sees
         // `.unknownToken` and signs in again, which is also safe.
+        // O(n); runs only when a sign-in finds the table full.
         let dead = sessions.values.filter {
             $0.revocation != nil || now >= Saturating.add($0.accessExpiresAt, configuration.refreshWindowMillis)
         }
-        for session in dead {
-            sessions[session.id] = nil
-            sessionByAccessToken[session.accessToken] = nil
-            sessionByRefreshToken[session.refreshToken] = nil
-            for retired in session.retiredRefreshTokens { sessionByRefreshToken[retired] = nil }
-        }
+        for session in dead { removeSession(session.id) }
     }
 
     static func randomToken() -> String {

@@ -69,13 +69,15 @@ public enum DenialReason: Hashable, Sendable {
     case unknownTool
     case unknownTurn
     case contained
+    /// Review cleared, but the device has not signed in again yet.
+    case notSignedIn
     case restricted
     case approvalDenied
-    /// The approval was given, but containment, restriction or new
-    /// untrusted input arrived while the user was deciding.
+    /// The approval was given, but the containment state changed (even if
+    /// it changed back) or new untrusted input arrived while the user was
+    /// deciding.
     case contextChangedDuringApproval
     case writeVelocity
-    case toolFailed
 }
 
 public enum GateDecision: Hashable, Sendable {
@@ -92,7 +94,7 @@ public protocol ToolPolicy: Sendable {
 }
 
 /// The default policy:
-/// - contained or awaiting sign-in: deny everything;
+/// - contained (or awaiting sign-in): deny everything;
 /// - restricted: deny writes, allow reads;
 /// - reads: allow (reading is how untrusted content gets in, but reading
 ///   alone changes nothing);
@@ -108,7 +110,11 @@ public struct ProvenancePolicy: ToolPolicy {
     public init() {}
 
     public func decide(_ spec: ToolSpec, taint: Set<UntrustedSource>, state: ContainmentState) -> GateDecision {
-        guard state.allowsAgentReads else { return .deny(.contained) }
+        switch state {
+        case .contained: return .deny(.contained)
+        case .awaitingSignIn: return .deny(.notSignedIn)
+        case .normal, .restricted: break
+        }
         switch spec.effect {
         case .read:
             return .allow

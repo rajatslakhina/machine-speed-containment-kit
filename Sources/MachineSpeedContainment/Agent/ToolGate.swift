@@ -14,6 +14,9 @@ public protocol ApprovalProviding: Sendable {
 public enum ToolOutcome: Sendable, Equatable {
     case executed(output: String, approved: Bool)
     case denied(DenialReason)
+    /// The gate let the call run and the handler threw. Not a denial: a
+    /// write may have partly happened, and the app should treat it as such.
+    case failed(String)
 
     public var didExecute: Bool {
         if case .executed = self { return true }
@@ -27,10 +30,11 @@ public typealias ToolHandler = @Sendable (ToolCall) async throws -> String
 /// velocity checks.
 ///
 /// **Reentrancy.** `run` suspends twice: reading containment state, and
-/// waiting for the user's approval (which can take minutes). Both are
-/// handled by deciding again after the approval returns. If the device was
-/// contained, restricted, or the turn took in new untrusted content while
-/// the sheet was open, the stale "yes" does not carry over.
+/// waiting for the user's approval (which can take minutes). After the
+/// approval returns, the gate checks the controller's transition counter
+/// and decides again. If containment changed at all while the sheet was
+/// open (even contained and back to normal), or the turn took in new
+/// untrusted content, the stale "yes" does not carry over.
 public actor ToolGate {
     public struct Configuration: Sendable {
         /// Agent writes that may *execute* (after any approval): burst and rate.
@@ -110,10 +114,10 @@ public actor ToolGate {
         guard let tool = tools[call.name] else { return .denied(.unknownTool) }
         guard turns[turnID] != nil else { return .denied(.unknownTurn) }
 
-        let stateBefore = await controller.state
+        let before = await controller.snapshot
         // Suspension above: read taint only now.
         guard let taintBefore = turns[turnID] else { return .denied(.unknownTurn) }
-        let first = policy.decide(tool.spec, taint: taintBefore, state: stateBefore)
+        let first = policy.decide(tool.spec, taint: taintBefore, state: before.state)
 
         var approved = false
         switch first {
@@ -126,9 +130,10 @@ public actor ToolGate {
             guard await approver.decide(request) else { return .denied(.approvalDenied) }
             approved = true
             // The approval was for the world as it was. Decide again.
-            let stateAfter = await controller.state
+            let after = await controller.snapshot
+            guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }
             guard let taintAfter = turns[turnID] else { return .denied(.unknownTurn) }
-            let second = policy.decide(tool.spec, taint: taintAfter, state: stateAfter)
+            let second = policy.decide(tool.spec, taint: taintAfter, state: after.state)
             guard second == first else { return .denied(.contextChangedDuringApproval) }
         }
 
@@ -143,7 +148,7 @@ public actor ToolGate {
         do {
             output = try await tool.handler(call)
         } catch {
-            return .denied(.toolFailed)
+            return .failed(String(describing: error))
         }
         // The result itself may carry someone else's words into the turn.
         ingest(tool.spec.outputProvenance, into: turnID)

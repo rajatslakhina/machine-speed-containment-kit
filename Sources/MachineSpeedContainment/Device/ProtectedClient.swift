@@ -9,6 +9,9 @@ public protocol EdgeTransport: Sendable {
 public enum ProtectedCallResult: Sendable, Equatable {
     case ok
     case refused(EdgeResponse)
+    /// The session is gone without containment (never signed in, expired,
+    /// or forgotten by the server): show sign-in.
+    case needsSignIn
     /// Not sent: the device is contained or awaiting sign-in, or has no
     /// credentials. (`.restricted` does not block requests; it only stops
     /// agent writes.)
@@ -38,8 +41,10 @@ public actor ProtectedClient {
         } catch let VaultError.revoked(reason, order) {
             if let order { _ = await controller.apply(order) }
             return .blockedLocally("revoked: \(reason)")
+        } catch VaultError.signedOut {
+            return .needsSignIn
         } catch {
-            return .blockedLocally("no credentials")
+            return .blockedLocally("refresh failed; try again")
         }
         // Re-check after the suspension: containment may have landed while
         // the vault was refreshing.
@@ -48,6 +53,7 @@ public actor ProtectedClient {
         if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }
+        if case .unauthorized(.unknownToken) = response { return .needsSignIn }
         return response.isOK ? .ok : .refused(response)
     }
 

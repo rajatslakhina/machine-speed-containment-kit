@@ -34,6 +34,14 @@ public enum ContainmentState: Sendable, Equatable {
     }
 }
 
+/// The state plus a counter that moves on every transition, so a caller
+/// that suspended can tell "nothing happened" from "something happened and
+/// came back" (normal → contained → … → normal).
+public struct ContainmentSnapshot: Sendable, Equatable {
+    public let state: ContainmentState
+    public let epoch: UInt64
+}
+
 public enum OrderOutcome: Sendable, Equatable {
     case applied(ContainmentState)
     case rejected(OrderRejection)
@@ -60,6 +68,9 @@ public actor ContainmentController {
     /// session still verifies after the vault has been wiped.
     public private(set) var boundSessionID: String?
     private var lastAppliedSequence: Int64 = 0
+    /// Bumped on every state transition. Wrap-around after 2^64
+    /// transitions is unreachable and harmless (only equality is compared).
+    private var epoch: UInt64 = 0
     private var observers: [UUID: AsyncStream<ContainmentState>.Continuation] = [:]
 
     public init(vault: any CredentialStore, verifier: OrderVerifier, clock: any ContainmentClock) {
@@ -67,6 +78,13 @@ public actor ContainmentController {
         self.verifier = verifier
         self.clock = clock
     }
+
+    deinit {
+        // End every observer's `for await` loop when the controller goes away.
+        for continuation in observers.values { continuation.finish() }
+    }
+
+    public var snapshot: ContainmentSnapshot { ContainmentSnapshot(state: state, epoch: epoch) }
 
     /// The one way to sign in. Refused (returns false, installs nothing)
     /// while contained: the way out of containment is human review, not
@@ -155,6 +173,7 @@ public actor ContainmentController {
     private func transition(to newState: ContainmentState) {
         guard newState != state else { return }
         state = newState
+        epoch &+= 1
         for continuation in observers.values { continuation.yield(newState) }
     }
 }

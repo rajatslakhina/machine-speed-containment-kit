@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import MachineSpeedContainment
@@ -138,6 +139,100 @@ final class ContainmentControllerTests: XCTestCase {
         XCTAssertEqual(state, .awaitingSignIn)
     }
 
+    /// A contain order for the new session lands while `signIn` awaits the
+    /// install: containment wins and `signIn` reports false.
+    func testContainOrderDuringSignInWins() async throws {
+        let clock = ManualClock()
+        let edge = EdgeGuard(clock: clock)
+        let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
+                                              url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
+        let grant = try await edge.issueSession(principal: "p", scopes: [], proof: proof)
+        let orderValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        let spy = SpyStore()
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: spy, verifier: verifier, clock: clock)
+        await spy.onNextInstall { _ = await controller.apply(order) }
+        let signedIn = await controller.signIn(grant)
+        XCTAssertFalse(signedIn)
+        let state = await controller.state
+        guard case .contained = state else { return XCTFail("\(state)") }
+    }
+
+    /// A release lands while the contain path awaits the wipe: the newer
+    /// order wins and the contain call reports the final state.
+    func testReleaseDuringTheContainWipeWins() async throws {
+        let clock = ManualClock()
+        let edge = EdgeGuard(clock: clock)
+        let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
+                                              url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
+        let grant = try await edge.issueSession(principal: "p", scopes: [], proof: proof)
+        let containValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let contain = try XCTUnwrap(containValue)
+        let releaseValue = await edge.release(sessionID: grant.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        let spy = SpyStore()
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: spy, verifier: verifier, clock: clock)
+        let signedIn = await controller.signIn(grant)
+        XCTAssertTrue(signedIn)
+        await spy.onNextRevoke { _ = await controller.apply(release) }
+        let outcome = await controller.apply(contain)
+        XCTAssertEqual(outcome, .applied(.awaitingSignIn))
+    }
+
+    /// A device offline for more than a day, whose contain push was lost,
+    /// still contains on its next call: the edge re-signs the old order.
+    func testDeviceBackAfterTwentyFiveHoursStillContains() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        world.clock.advance(byMillis: 90_000_000)
+        let result = await world.client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .blockedLocally("revoked: manual"))
+        let state = await world.controller.state
+        guard case .contained = state else { return XCTFail("\(state)") }
+    }
+
+    func testAnyPinnedKeyVerifiesSoTheServerCanRotate() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let nextKey = P256.Signing.PrivateKey().publicKey.rawRepresentation
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKeys: [nextKey, world.edge.orderVerificationKey]))
+        let orderValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        XCTAssertNil(verifier.check(order, expectedSessionID: world.grant.sessionID, lastAppliedSequence: 0,
+                                    nowMillis: world.clock.nowMillis()))
+        XCTAssertNil(OrderVerifier(pinnedPublicKeys: []))
+        XCTAssertNil(OrderVerifier(pinnedPublicKeys: [Data([1, 2, 3])]))
+    }
+
+    func testObserversFinishWhenTheControllerGoesAway() async throws {
+        let stream = try await Self.streamFromAShortLivedController()
+        // Race the stream's end against a 3 s timer, so a stream that never
+        // finishes fails the test instead of hanging the run.
+        let finished = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var iterator = stream.makeAsyncIterator()
+                guard await iterator.next() == .normal else { return false }
+                return await iterator.next() == nil && !Task.isCancelled
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(finished, "the stream must finish once the controller is deallocated")
+    }
+
+    private static func streamFromAShortLivedController() async throws -> AsyncStream<ContainmentState> {
+        let key = P256.Signing.PrivateKey().publicKey.rawRepresentation
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: key))
+        let controller = ContainmentController(vault: SpyStore(), verifier: verifier, clock: ManualClock())
+        return await controller.states()
+    }
+
     /// The ordering guarantee: state flips before the wipe is awaited.
     func testStateFlipsBeforeCredentialsAreWiped() async throws {
         let edge = EdgeGuard(clock: ManualClock())
@@ -222,8 +317,10 @@ final class CredentialVaultTests: XCTestCase {
         let tasks = (0..<10).map { _ in
             Task { try await vault.authorize(method: "GET", url: profileURL) }
         }
+        // Hold the refresh open until all ten callers are suspended on it,
+        // so a broken single-flight would have started ten refreshes.
         await refresher.waitForCalls(1)
-        for _ in 0..<200 { await Task.yield() }
+        while await vault.refreshWaiters < 10 { await Task.yield() }
         await refresher.release()
         for task in tasks {
             let auth = try await task.value
@@ -266,6 +363,41 @@ final class CredentialVaultTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? VaultError, .revoked(reason: "manual", order: order))
         }
+    }
+
+    /// A sign-in that lands while a refresh is in flight supersedes it:
+    /// the waiting caller gets the new grant, not `.signedOut`.
+    func testSignInDuringARefreshGivesWaitersTheNewGrant() async throws {
+        let clock = ManualClock(startMillis: 1_000_000)
+        let refresher = GatedRefresher(result: .success(makeGrant(expiresAt: 10_000_000, access: "A2", refresh: "R2")))
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: refresher, clock: clock,
+                                    tokenURL: MachineSpeedDrill.tokenURL)
+        await vault.install(makeGrant(expiresAt: 1_010_000))
+        let task = Task { try await vault.authorize(method: "GET", url: profileURL) }
+        await refresher.waitForCalls(1)
+        await vault.install(makeGrant(sessionID: "s-new", expiresAt: 10_000_000, access: "A-new", refresh: "R-new"))
+        await refresher.release()
+        let auth = try await task.value
+        XCTAssertEqual(auth.accessToken, "A-new")
+    }
+
+    /// The server forgot the session (expired or pruned): the vault drops
+    /// the grant and the client says "sign in", not "contained".
+    func testForgottenSessionAsksForSignInWithoutContaining() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let clock = world.clock
+        let refresher = GatedRefresher(result: .failure(.unknownRefreshToken))
+        await refresher.release()
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: refresher, clock: clock,
+                                    tokenURL: MachineSpeedDrill.tokenURL)
+        await vault.install(makeGrant(sessionID: world.grant.sessionID, expiresAt: clock.nowMillis()))
+        let client = ProtectedClient(vault: vault, controller: world.controller, transport: CountingTransport())
+        let result = await client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .needsSignIn)
+        let phase = await vault.phase
+        XCTAssertEqual(phase, .signedOut)
+        let state = await world.controller.state
+        XCTAssertEqual(state, .normal)
     }
 
     func testFreshTokenIsUsedWithoutRefreshing() async throws {

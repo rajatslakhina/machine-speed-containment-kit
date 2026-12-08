@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Mutation check: each `run` line deletes or weakens one defence the README
 # credits, rebuilds, runs the tests, and restores the file. Every mutant
-# must be "killed" (a test fails). A mutant that does not compile, or a
-# pattern that no longer matches the source, counts as a failure too.
+# must be "killed" (a test fails, or the run exceeds 10 minutes). A mutant
+# that does not compile, or a
+# pattern that does not match the source exactly once, counts as a failure too.
 # Exit code = number of mutants that were not killed, so CI enforces it.
 set -u
 cd "$(dirname "$0")/.."
@@ -17,12 +18,13 @@ run() {
   local name=$1 file=$2 old=$3 new=$4
   cp "$file" "$BACKUP"
   CURRENT="$file"
-  if ! python3 -c "import sys;p=sys.argv[1];s=open(p).read();o=sys.argv[2];n=sys.argv[3];assert o in s;open(p,'w').write(s.replace(o,n,1))" "$file" "$old" "$new" 2>/dev/null; then
+  if ! python3 -c "import sys;p=sys.argv[1];s=open(p).read();o=sys.argv[2];n=sys.argv[3];assert s.count(o)==1;open(p,'w').write(s.replace(o,n,1))" "$file" "$old" "$new" 2>/dev/null; then
     echo "$name: PATTERN MISSING"; SURVIVORS=$((SURVIVORS+1)); restore; return
   fi
   if ! swift build --build-tests > /dev/null 2>&1; then
     echo "$name: DID NOT COMPILE"; SURVIVORS=$((SURVIVORS+1))
-  elif swift test --skip-build > /dev/null 2>&1; then
+  # perl's alarm bounds a mutant that makes a test hang (10 minutes).
+  elif perl -e 'alarm shift; exec @ARGV' 600 swift test --skip-build > /dev/null 2>&1; then
     echo "$name: SURVIVED"; SURVIVORS=$((SURVIVORS+1))
   else
     echo "$name: killed"
@@ -32,15 +34,15 @@ run() {
 
 # Proof of possession (DPoPVerifier)
 run proof-key-binding     $S/Proof/DPoPVerifier.swift 'if let boundThumbprint, thumbprint != boundThumbprint { return .rejected(.keyNotBound) }' ''
-run proof-replay-cache    $S/Proof/DPoPVerifier.swift 'if let entry = seen[cacheKey], entry.expiresAt > nowMillis { return .rejected(.replayed) }' ''
+run proof-replay-cache    $S/Proof/DPoPVerifier.swift 'if let seenUntil = cache.entries[claims.jti], seenUntil > nowMillis { return .rejected(.replayed) }' ''
 run proof-token-hash      $S/Proof/DPoPVerifier.swift 'guard claims.ath == accessTokenHash(accessToken) else { return .rejected(.tokenHashMismatch) }' ''
 run proof-iat-window      $S/Proof/DPoPVerifier.swift 'guard iatMillis >= oldest, iatMillis <= newest else { return .rejected(.outsideTimeWindow) }' ''
 run proof-alg             $S/Proof/DPoPVerifier.swift 'guard header.alg == "ES256" else { return .rejected(.unsupportedAlgorithm) }' ''
 run proof-typ             $S/Proof/DPoPVerifier.swift 'guard header.typ == "dpop+jwt" else { return .rejected(.wrongType) }' ''
 run proof-private-key     $S/Proof/DPoPVerifier.swift 'guard rawJWK["d"] == nil else { return .rejected(.privateKeyInHeader) }' ''
-run proof-per-key-quota   $S/Proof/DPoPVerifier.swift '              perKey[thumbprint, default: 0] < configuration.maxEntriesPerKey
-        else' '              true
-        else'
+run proof-per-key-quota   $S/Proof/DPoPVerifier.swift 'guard cache.entries.count < configuration.maxEntriesPerKey else {' 'guard true else {'
+run proof-htu-normalised  $S/Proof/DPoPVerifier.swift 'let presentedHTU = normalizedHTU(claims.htu),' 'let presentedHTU = Optional(claims.htu),'
+run proof-canonical-thumbprint $S/Proof/DPoPVerifier.swift 'let thumbprint = canonicalJWK.thumbprint' 'let thumbprint = header.jwk.thumbprint'
 
 # Edge (EdgeGuard)
 run edge-proof-before-velocity $S/Edge/EdgeGuard.swift 'let verdict = verifier.verify(proof, method: endpoint.method' '_ = highImpactLimiter.consume(VelocityKey(principal: session.principal, impact: endpoint.impact), now: now)
@@ -50,22 +52,46 @@ run edge-stolen-token     $S/Edge/EdgeGuard.swift 'return revoke(sessionID: sess
 run edge-refresh-reuse    $S/Edge/EdgeGuard.swift 'if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }' ''
 run edge-sign-in-limit    $S/Edge/EdgeGuard.swift 'guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }' ''
 run edge-sign-in-cache    $S/Edge/EdgeGuard.swift 'let verdict = signInVerifier.verify(proof,' 'let verdict = verifier.verify(proof,'
-run edge-newest-order     $S/Edge/EdgeGuard.swift 'if session.revocation != nil, let order = session.latestOrder { return .revoked(order) }' 'if let order = session.revocation { return .revoked(order) }'
+run edge-newest-order     $S/Edge/EdgeGuard.swift 'session.latestOrder = order
+        sessions[sessionID] = session
+        enqueuePush(order)
+        return order
+    }
+
+    /// Orders waiting' 'sessions[sessionID] = session
+        enqueuePush(order)
+        return order
+    }
+
+    /// Orders waiting'
+run edge-order-resign     $S/Edge/EdgeGuard.swift 'guard now >= Saturating.add(stored.order.issuedAtMillis, configuration.orderRefreshAfterMillis) else {' 'guard false else {'
+run edge-refresh-grace    $S/Edge/EdgeGuard.swift 'return grant(for: session)
+            }' '_ = grant(for: session)
+            }'
+run edge-trip-principal   $S/Edge/EdgeGuard.swift 'revoke(sessionID: other, reason: "velocity_trip")' '_ = other'
+run edge-principal-cap    $S/Edge/EdgeGuard.swift 'removeSession(oldest.id)' '_ = oldest'
 run edge-config-clamp     $S/Edge/EdgeGuard.swift 'let configuration = configuration.clamped
         self.configuration = configuration' 'self.configuration = configuration'
 
 # Containment orders and state (ContainmentOrder, ContainmentController)
-run order-signature       $S/Edge/ContainmentOrder.swift 'guard publicKey.isValidSignature(signature, for: order.canonicalBytes) else { return .badSignature }' ''
+run order-signature       $S/Edge/ContainmentOrder.swift 'guard publicKeys.contains(where: { $0.isValidSignature(signature, for: order.canonicalBytes) }) else {
+            return .badSignature
+        }' ''
 run order-sequence        $S/Edge/ContainmentOrder.swift 'guard order.sequence > lastAppliedSequence else { return .staleSequence }' ''
 run state-before-wipe     $S/Device/ContainmentController.swift 'transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))
             await vault.revoke(reason: signed.order.reason)' 'await vault.revoke(reason: signed.order.reason)
             transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))'
 run release-without-contain $S/Device/ContainmentController.swift 'transition(to: .awaitingSignIn)
                 await vault.revoke(reason: signed.order.reason)' 'break'
-run sign-in-while-contained $S/Device/ContainmentController.swift 'if case .contained = state { return false }' ''
+run sign-in-while-contained $S/Device/ContainmentController.swift 'if case .contained = state { return false }
+        boundSessionID' 'boundSessionID'
+run controller-observers-finish $S/Device/ContainmentController.swift 'for continuation in observers.values { continuation.finish() }' ''
 
 # Device credentials and client (CredentialVault, ProtectedClient)
 run vault-generation      $S/Device/CredentialVault.swift 'guard generation == startedUnder else {' 'guard true else {'
+run vault-single-flight   $S/Device/CredentialVault.swift 'if let inFlight = refreshTask, refreshTaskGeneration == startedUnder {' 'if false, let inFlight = refreshTask, refreshTaskGeneration == startedUnder {'
+run vault-superseded-retry $S/Device/CredentialVault.swift 'if grant != nil { throw GrantSuperseded() }' ''
+run vault-forgotten-session $S/Device/CredentialVault.swift 'if case EdgeError.unknownRefreshToken = error {' 'if case EdgeError.unknownRefreshToken = error, false {'
 run client-pull-path      $S/Device/ProtectedClient.swift 'if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }' ''
@@ -74,6 +100,7 @@ run client-recheck        $S/Device/ProtectedClient.swift '// the vault was refr
 
 # Agent tools (ToolGate)
 run gate-redecide         $S/Agent/ToolGate.swift 'guard second == first else { return .denied(.contextChangedDuringApproval) }' '_ = second'
+run gate-epoch            $S/Agent/ToolGate.swift 'guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }' ''
 run gate-taint-from-output $S/Agent/ToolGate.swift 'ingest(tool.spec.outputProvenance, into: turnID)
         return' 'return'
 

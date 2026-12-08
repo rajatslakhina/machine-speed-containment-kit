@@ -26,7 +26,7 @@ actor GatedRefresher: TokenRefreshing {
     private(set) var calls = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var released = false
-    private let result: Result<TokenGrant, EdgeError>
+    private var result: Result<TokenGrant, EdgeError>
 
     init(result: Result<TokenGrant, EdgeError>) {
         self.result = result
@@ -49,6 +49,8 @@ actor GatedRefresher: TokenRefreshing {
     func waitForCalls(_ count: Int) async {
         while calls < count { await Task.yield() }
     }
+
+    func setResult(_ newResult: Result<TokenGrant, EdgeError>) { result = newResult }
 }
 
 /// An approver that runs an action (e.g. containing the device) while the
@@ -81,13 +83,30 @@ actor SpyStore: CredentialStore {
     private weak var controller: ContainmentController?
     private(set) var statesSeenDuringWipe: [ContainmentState] = []
     private(set) var installs: [TokenGrant] = []
+    private var duringInstall: (@Sendable () async -> Void)?
+    private var duringRevoke: (@Sendable () async -> Void)?
 
     func observe(_ controller: ContainmentController) { self.controller = controller }
 
-    func install(_ grant: TokenGrant) async { installs.append(grant) }
+    /// Runs once, inside the next `install`, to land an order mid-await.
+    func onNextInstall(_ action: @escaping @Sendable () async -> Void) { duringInstall = action }
+    /// Runs once, inside the next `revoke`.
+    func onNextRevoke(_ action: @escaping @Sendable () async -> Void) { duringRevoke = action }
+
+    func install(_ grant: TokenGrant) async {
+        installs.append(grant)
+        if let action = duringInstall {
+            duringInstall = nil
+            await action()
+        }
+    }
 
     func revoke(reason: String) async {
         if let controller { statesSeenDuringWipe.append(await controller.state) }
+        if let action = duringRevoke {
+            duringRevoke = nil
+            await action()
+        }
     }
 }
 

@@ -28,11 +28,12 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
     }
 
-    func testThumbprintMatchesRFC7638CanonicalForm() throws {
-        let jwk = key.publicJWK
-        let canonical = #"{"crv":"P-256","kty":"EC","x":"\#(jwk.x)","y":"\#(jwk.y)"}"#
-        XCTAssertEqual(jwk.thumbprint, Base64URL.encode(Data(SHA256.hash(data: Data(canonical.utf8)))))
-        XCTAssertNotEqual(jwk.thumbprint, try SoftwareProofKey().publicJWK.thumbprint)
+    /// Published test vector: the P-256 JWK used in RFC 9449's examples
+    /// and the `jkt` value RFC 9449 gives for it.
+    func testThumbprintMatchesThePublishedRFC9449Vector() {
+        let jwk = PublicJWK(x: "l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs",
+                            y: "9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA")
+        XCTAssertEqual(jwk.thumbprint, "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I")
     }
 
     func testProofFromAnotherKeyIsRejectedAsNotBound() throws {
@@ -78,8 +79,10 @@ final class DPoPTests: XCTestCase {
 
     /// One key flooding its own valid proofs fills its own quota, not the
     /// cache everyone shares.
-    func testOneKeyCannotFillTheSharedReplayCache() throws {
-        var verifier = DPoPVerifier(configuration: .init(replayCacheCapacity: 100, maxEntriesPerKey: 10))
+    /// Each key has its own cache: one key exhausting its quota leaves
+    /// every other key untouched.
+    func testOneKeyExhaustsOnlyItsOwnQuota() throws {
+        var verifier = DPoPVerifier(configuration: .init(maxEntriesPerKey: 10))
         for _ in 0..<10 { XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint)) }
         XCTAssertEqual(verify(try proof(), &verifier), .rejected(.replayCacheFull))
         let other = try SoftwareProofKey()
@@ -92,13 +95,13 @@ final class DPoPTests: XCTestCase {
 
     func testOutOfRangeConfigurationSetAfterInitIsClamped() throws {
         var configuration = DPoPVerifier.Configuration()
-        configuration.replayCacheCapacity = -1
+        configuration.maxTrackedKeys = -1
         configuration.maxEntriesPerKey = 0
         configuration.maxProofBytes = Int.min
         configuration.maxAgeMillis = Int64.max
         configuration.maxSkewMillis = Int64.max
         var verifier = DPoPVerifier(configuration: configuration)
-        XCTAssertEqual(verifier.configuration.replayCacheCapacity, 1)
+        XCTAssertEqual(verifier.configuration.maxTrackedKeys, 1)
         XCTAssertEqual(verifier.configuration.maxEntriesPerKey, 1)
         XCTAssertEqual(verifier.configuration.maxProofBytes, 1_024)
         XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
@@ -111,6 +114,37 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verify(built, &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
         XCTAssertNil(normalizedHTU("ftp://api.example.com/x"))
         XCTAssertNil(normalizedHTU("/relative/path"))
+    }
+
+    /// RFC 9449 §4.3: the *presented* htu is normalised too, so a client
+    /// that writes the host in capitals with the default port is accepted.
+    func testPresentedHTUIsNormalisedBeforeComparison() throws {
+        var verifier = DPoPVerifier()
+        let claims: [String: Any] = ["jti": "j1", "htm": "GET", "htu": "https://API.example.com:443/v1/profile",
+                                     "iat": clock.nowMillis() / 1_000, "ath": accessTokenHash("tok")]
+        let crafted = try craftProof(header: ["typ": "dpop+jwt", "alg": "ES256", "jwk": jwkDictionary(key.publicJWK)],
+                                     claims: claims, key: key)
+        XCTAssertEqual(verify(crafted, &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
+    }
+
+    /// A second spelling of the same key (spare base64url bits set) must
+    /// never count as a different key: either it is rejected, or it maps
+    /// to the canonical thumbprint.
+    func testNonCanonicalKeySpellingMapsToTheCanonicalThumbprint() throws {
+        var verifier = DPoPVerifier()
+        let jwk = key.publicJWK
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        guard let last = jwk.x.last, let index = alphabet.firstIndex(of: last) else { return XCTFail("bad x") }
+        let respelled = String(jwk.x.dropLast()) + String(alphabet[index ^ 1])  // flips a spare bit
+        var header = jwkDictionary(jwk)
+        header["x"] = respelled
+        let claims: [String: Any] = ["jti": "j2", "htm": "GET", "htu": profileURL,
+                                     "iat": clock.nowMillis() / 1_000, "ath": accessTokenHash("tok")]
+        let crafted = try craftProof(header: ["typ": "dpop+jwt", "alg": "ES256", "jwk": header], claims: claims, key: key)
+        let verdict = verifier.verify(crafted, method: "GET", url: profileURL, accessToken: "tok",
+                                      boundThumbprint: nil, nowMillis: clock.nowMillis())
+        XCTAssertTrue(verdict == .valid(thumbprint: jwk.thumbprint) || verdict == .rejected(.badSignature),
+                      "got \(verdict)")
     }
 
     func testTamperedClaimsFailSignature() throws {
@@ -168,14 +202,23 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verify(try proof(jti: String(repeating: "j", count: 129)), &verifier), .rejected(.missingJTI))
     }
 
-    func testFullReplayCacheFailsClosedThenRecoversAfterExpiry() throws {
-        var verifier = DPoPVerifier(configuration: .init(replayCacheCapacity: 3))
-        for _ in 0..<3 { XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint)) }
-        XCTAssertEqual(verify(try proof(), &verifier), .rejected(.replayCacheFull))
-        XCTAssertEqual(verifier.replayCacheCount, 3)
-        clock.advance(byMillis: 62_000)
+    func testFullKeyTableRefusesOnlyNewKeysThenRecoversAfterExpiry() throws {
+        var verifier = DPoPVerifier(configuration: .init(maxTrackedKeys: 2))
+        let second = try SoftwareProofKey()
+        let third = try SoftwareProofKey()
         XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
-        XCTAssertEqual(verifier.replayCacheCount, 1, "expired entries were reclaimed")
+        XCTAssertEqual(verify(try proof(signer: second), &verifier, bound: second.publicJWK.thumbprint),
+                       .valid(thumbprint: second.publicJWK.thumbprint))
+        XCTAssertEqual(verify(try proof(signer: third), &verifier, bound: third.publicJWK.thumbprint),
+                       .rejected(.replayCacheFull), "a brand-new key is refused while the table is full")
+        XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint),
+                       "a key already tracked keeps working")
+        XCTAssertEqual(verifier.trackedKeyCount, 2)
+        clock.advance(byMillis: 62_000)
+        XCTAssertEqual(verify(try proof(signer: third), &verifier, bound: third.publicJWK.thumbprint),
+                       .valid(thumbprint: third.publicJWK.thumbprint))
+        XCTAssertEqual(verifier.trackedKeyCount, 1, "keys whose proofs all expired were dropped")
+        XCTAssertEqual(verifier.replayCacheCount, 1)
     }
 
     func testRejectedProofsAreNotRecorded() throws {
@@ -192,6 +235,16 @@ final class DPoPTests: XCTestCase {
     /// Where the machine can make a Secure Enclave key, proofs it signs
     /// must verify like any other; where it can't, `.requireHardware` must
     /// throw rather than silently fall back.
+    func testSecureEnclaveKeySurvivesARoundTripThroughItsDataRepresentation() throws {
+        guard SecureEnclave.isAvailable, let original = try? SecureEnclaveProofKey() else {
+            throw XCTSkip("no Secure Enclave key can be made on this machine")
+        }
+        let restored = try SecureEnclaveProofKey(dataRepresentation: original.dataRepresentation)
+        XCTAssertEqual(restored.publicJWK, original.publicJWK)
+        XCTAssertThrowsError(try SecureEnclaveProofKey(dataRepresentation: Data([1, 2, 3])))
+        XCTAssertEqual(PublicJWK(p256: P256.Signing.PrivateKey().publicKey)?.crv, "P-256")
+    }
+
     func testSecureEnclaveKeySignsVerifiableProofsOrRequireHardwareThrows() throws {
         guard SecureEnclave.isAvailable, let enclaveKey = try? SecureEnclaveProofKey() else {
             XCTAssertThrowsError(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware))

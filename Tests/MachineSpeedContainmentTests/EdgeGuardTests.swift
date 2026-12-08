@@ -150,10 +150,11 @@ final class EdgeGuardTests: XCTestCase {
         }
     }
 
-    func testRetiredRefreshTokenRevokesTheSession() async throws {
+    func testRetiredRefreshTokenAfterTheGraceWindowRevokesTheSession() async throws {
         let edge = makeEdge()
         let grant = try await signIn(edge)
         _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        clock.advance(byMillis: 30_001)
         do {
             _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
             XCTFail("reuse must revoke")
@@ -162,6 +163,33 @@ final class EdgeGuardTests: XCTestCase {
         }
         let revoked = await edge.isRevoked(sessionID: grant.sessionID)
         XCTAssertTrue(revoked)
+    }
+
+    /// A lost response followed by a retry with the same key is not theft:
+    /// within the grace window it gets the same rotated grant back.
+    func testRetryWithThePreviousTokenInsideTheGraceWindowIsIdempotent() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let rotated = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        clock.advance(byMillis: 5_000)
+        let retried = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        XCTAssertEqual(retried, rotated)
+        let revoked = await edge.isRevoked(sessionID: grant.sessionID)
+        XCTAssertFalse(revoked)
+        let response = try await call(edge, MachineSpeedDrill.profile, rotated)
+        XCTAssertEqual(response, .ok)
+    }
+
+    func testPreviousTokenFromAnotherKeyInsideTheGraceWindowRevokes() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        do {
+            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof(try SoftwareProofKey()))
+            XCTFail("a thief's retry must revoke")
+        } catch let EdgeError.revoked(order) {
+            XCTAssertEqual(order.order.reason, "refresh_token_reuse")
+        }
     }
 
     func testRefreshAfterTheWindowIsRefused() async throws {
@@ -201,19 +229,25 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertEqual(response, .ok)
     }
 
-    /// Even with a generous sign-in budget, sign-in proofs live in their own
-    /// replay cache: filling it cannot touch existing sessions' requests.
-    func testSignInProofsUseTheirOwnReplayCache() async throws {
-        let edge = makeEdge(.init(signInPolicy: .init(capacity: 10_000, refillPerSecond: 0),
-                                  verifier: .init(replayCacheCapacity: 50, maxEntriesPerKey: 50)))
+    /// Sign-in proofs live in their own verifier. A flood of fresh-key
+    /// sign-ins fills the *sign-in* key table, never the one existing
+    /// sessions' requests use: a session that has been idle past the proof
+    /// window (its key's entries expired) still gets back in.
+    func testSignInProofsUseTheirOwnKeyTable() async throws {
+        // maxSessions 49 lets the key tables be 50 (raised to at least maxSessions + 1).
+        let edge = makeEdge(.init(maxSessions: 49, signInPolicy: .init(capacity: 10_000, refillPerSecond: 0),
+                                  verifier: .init(maxTrackedKeys: 50)))
         let grant = try await signIn(edge)
+        let first = try await call(edge, MachineSpeedDrill.profile, grant)
+        XCTAssertEqual(first, .ok)
+        clock.advance(byMillis: 61_000)  // the victim's proofs expire
         var refused = 0
         for _ in 0..<200 {
             let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
                                                   url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
             do { _ = try await edge.issueSession(principal: "flood", scopes: [], proof: proof) } catch { refused += 1 }
         }
-        XCTAssertEqual(refused, 151, "the sign-in cache holds 50 proofs; the flood fills it")
+        XCTAssertEqual(refused, 150, "the sign-in key table holds 50 live keys; the flood fills it")
         let response = try await call(edge, MachineSpeedDrill.profile, grant)
         XCTAssertEqual(response, .ok)
     }
@@ -251,9 +285,85 @@ final class EdgeGuardTests: XCTestCase {
         clock.advance(byMillis: 1)
         let second = try await call(edge, MachineSpeedDrill.transfer, grant)
         guard case .revoked = second else { return XCTFail("expected revocation, got \(second)") }
+    }
+
+    /// `stolenTokenThreshold = Int.max` set after init: wrong-key proofs
+    /// are counted without overflow and never revoke.
+    func testHugeStolenTokenThresholdCountsWithoutTrapping() async throws {
+        var configuration = EdgeGuard.Configuration()
+        configuration.stolenTokenThreshold = Int.max
+        let edge = makeEdge(configuration)
+        let grant = try await signIn(edge)
         for _ in 0..<5 {
-            _ = try await call(edge, MachineSpeedDrill.profile, grant, signer: try SoftwareProofKey())
+            let response = try await call(edge, MachineSpeedDrill.profile, grant, signer: try SoftwareProofKey())
+            XCTAssertEqual(response, .unauthorized(.invalidProof(.keyNotBound)))
         }
+        let revoked = await edge.isRevoked(sessionID: grant.sessionID)
+        XCTAssertFalse(revoked)
+    }
+
+    /// Many signed-in keys flooding valid proofs each fill only their own
+    /// replay quota; a victim session is unaffected.
+    func testManyKeysFloodingCannotLockOutAVictim() async throws {
+        let edge = makeEdge(.init(standardPolicy: .init(capacity: 1, refillPerSecond: 0),
+                                  highImpactPolicy: .init(capacity: 1, refillPerSecond: 0),
+                                  maxSessions: 30, maxSessionsPerPrincipal: 30,
+                                  verifier: .init(maxEntriesPerKey: 2)))
+        let victim = try await signIn(edge)
+        for index in 0..<19 {
+            let attackerKey = try SoftwareProofKey()
+            let proof = try DPoPProofBuilder.make(key: attackerKey, method: "POST", url: MachineSpeedDrill.tokenURL,
+                                                  accessToken: nil, clock: clock)
+            let grant = try await edge.issueSession(principal: "attacker-\(index)", scopes: ["profile:read"], proof: proof)
+            for _ in 0..<10 { _ = try await call(edge, MachineSpeedDrill.profile, grant, signer: attackerKey) }
+        }
+        let response = try await call(edge, MachineSpeedDrill.profile, victim)
+        XCTAssertEqual(response, .ok)
+    }
+
+    /// After more than a day, the stored order is re-signed with a fresh
+    /// issuedAt and the same sequence, so the device will still accept it.
+    func testAnOldOrderIsReSignedBeforeItIsServed() async throws {
+        let edge = makeEdge(.init(accessTokenTTLMillis: 200_000_000, refreshWindowMillis: 200_000_000))
+        let grant = try await signIn(edge)
+        let originalValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let original = try XCTUnwrap(originalValue)
+        clock.advance(byMillis: 90_000_000)  // 25 h
+        let response = try await call(edge, MachineSpeedDrill.profile, grant)
+        guard case let .revoked(served) = response else { return XCTFail("\(response)") }
+        XCTAssertEqual(served.order.sequence, original.order.sequence)
+        XCTAssertEqual(served.order.issuedAtMillis, clock.nowMillis())
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        XCTAssertNil(verifier.check(served, expectedSessionID: grant.sessionID, lastAppliedSequence: 0,
+                                    nowMillis: clock.nowMillis()))
+        XCTAssertEqual(verifier.check(original, expectedSessionID: grant.sessionID, lastAppliedSequence: 0,
+                                      nowMillis: clock.nowMillis()), .tooOld)
+    }
+
+    func testVelocityTripRevokesEverySessionOfThePrincipal() async throws {
+        let edge = makeEdge(.init(highImpactPolicy: .init(capacity: 1, refillPerSecond: 0), tripThreshold: 1))
+        let first = try await signIn(edge)
+        let second = try await signIn(edge)
+        _ = try await call(edge, MachineSpeedDrill.transfer, first)
+        let tripped = try await call(edge, MachineSpeedDrill.transfer, first)
+        guard case .revoked = tripped else { return XCTFail("\(tripped)") }
+        let secondRevoked = await edge.isRevoked(sessionID: second.sessionID)
+        XCTAssertTrue(secondRevoked)
+    }
+
+    func testSigningInBeyondThePerPrincipalCapEndsTheOldestSession() async throws {
+        let edge = makeEdge(.init(maxSessionsPerPrincipal: 2))
+        let oldest = try await signIn(edge)
+        let middle = try await signIn(edge)
+        let newest = try await signIn(edge)
+        let oldResponse = try await call(edge, MachineSpeedDrill.profile, oldest)
+        XCTAssertEqual(oldResponse, .unauthorized(.unknownToken))
+        let middleResponse = try await call(edge, MachineSpeedDrill.profile, middle)
+        XCTAssertEqual(middleResponse, .ok)
+        let newestResponse = try await call(edge, MachineSpeedDrill.profile, newest)
+        XCTAssertEqual(newestResponse, .ok)
+        let count = await edge.sessionCount
+        XCTAssertEqual(count, 2)
     }
 
     func testRevokeIsIdempotentAndReleaseHasAHigherSequence() async throws {
