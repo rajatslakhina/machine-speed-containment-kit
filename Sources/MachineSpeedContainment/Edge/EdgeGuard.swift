@@ -273,12 +273,14 @@ public actor EdgeGuard {
     /// key is treated as a retry after a lost response, and gets the current
     /// rotated grant back, until the rotated grant is first used for a
     /// request, and in any case for `refreshGraceMillis` after the rotation.
-    /// Any other retired token, the previous one from another key, or the
-    /// previous one after the rotation was used *and* the grace window
-    /// ended, revokes the session: either a thief or the device is
-    /// replaying, and the edge cannot tell which. Retries, like every
-    /// refresh, are refused with `.unknownRefreshToken` once the refresh
-    /// window has closed.
+    /// While the refresh window is open, any other of the last
+    /// `retiredRefreshTokensKept` (8) retired tokens, the previous one from
+    /// another key, or the previous one after the rotation was used *and*
+    /// the grace window ended, revokes the session (the first and last of
+    /// these without looking at the proof): either a thief or the device is
+    /// replaying, and the edge cannot tell which. Once the refresh window
+    /// has closed, every refresh, retries included, is refused with
+    /// `.unknownRefreshToken`, as is a retired token older than those kept.
     public func refresh(refreshToken: String, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard let id = sessionByRefreshToken[refreshToken], var session = sessions[id] else {

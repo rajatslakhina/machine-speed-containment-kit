@@ -13,9 +13,13 @@
 # working tree, so an interrupted run (even SIGKILL) or a concurrent
 # `git add` cannot capture a mutant.
 set -u
+for tool in swift python3 perl rsync; do
+  command -v "$tool" > /dev/null 2>&1 || { echo "$tool is required"; exit 255; }
+done
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)" || { echo "cannot find the package root"; exit 255; }
 WORK="$(mktemp -d)" || { echo "mktemp -d failed"; exit 255; }
 [ -n "$WORK" ] && [ -d "$WORK" ] || { echo "no temporary directory"; exit 255; }
+WORK="$(cd "$WORK" && pwd -P)" || { echo "cannot resolve $WORK"; exit 255; }
 BACKUP=""
 CURRENT=""
 # Restore the mutated file and remove the copy even if the script is
@@ -24,13 +28,30 @@ restore() { if [ -n "$CURRENT" ]; then cp "$BACKUP" "$CURRENT"; CURRENT=""; fi; 
 trap 'restore; [ -n "$BACKUP" ] && rm -f "$BACKUP"; rm -rf "$WORK"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-rsync -a --exclude .build --exclude .git --exclude .swiftpm "$ROOT/" "$WORK/" || { echo "copying the package failed (is rsync installed?)"; exit 255; }
+# A temporary directory inside the package (TMPDIR pointing into it) would
+# put the mutants in the working tree after all: refuse.
+case "$WORK/" in "$ROOT"/*) WORK_INSIDE=1 ;; *) WORK_INSIDE=0 ;; esac
+if [ "$WORK_INSIDE" = 1 ]; then rmdir "$WORK"; WORK=""; echo "the temporary directory is inside the package; set TMPDIR elsewhere"; exit 255; fi
+rsync -a --exclude .build --exclude .git --exclude .swiftpm "$ROOT/" "$WORK/" || { echo "copying the package failed"; exit 255; }
 cd "$WORK" || { echo "cannot enter $WORK"; exit 255; }
-[ "$(pwd -P)" != "$ROOT" ] || { echo "refusing to mutate the working tree"; exit 255; }
 BACKUP="$(mktemp)" || { echo "mktemp failed"; exit 255; }
 SURVIVORS=0
+# Runs the tests with a 10-minute limit. The test run gets its own process
+# group, and on timeout the whole group is killed, so a hung xctest child is
+# not left running while later mutants build. Exit 142 means timed out.
+run_tests() {
+  perl -e '
+    my $limit = shift;
+    my $pid = fork // die "fork: $!";
+    if ($pid == 0) { setpgrp(0, 0); exec @ARGV or exit 127; }
+    local $SIG{ALRM} = sub { kill "KILL", -$pid; waitpid($pid, 0); exit 142; };
+    alarm $limit;
+    waitpid($pid, 0);
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' 600 swift test --skip-build > /dev/null 2>&1
+}
 # Baseline: the unmutated copy must build and pass, or "killed" means nothing.
-if ! swift build --build-tests > /dev/null 2>&1 || ! perl -e 'alarm shift; exec @ARGV' 600 swift test --skip-build > /dev/null 2>&1; then
+if ! swift build --build-tests > /dev/null 2>&1 || ! run_tests; then
   echo "baseline failed: the unmutated package does not build or its tests fail"; exit 255
 fi
 echo "baseline: ok"
@@ -44,8 +65,8 @@ run() {
   fi
   if ! swift build --build-tests > /dev/null 2>&1; then
     echo "$name: DID NOT COMPILE"; SURVIVORS=$((SURVIVORS+1))
-  # perl's alarm bounds a mutant that makes a test hang (10 minutes).
-  elif perl -e 'alarm shift; exec @ARGV' 600 swift test --skip-build > /dev/null 2>&1; then
+  # run_tests bounds a mutant that makes a test hang (10 minutes).
+  elif run_tests; then
     echo "$name: SURVIVED"; SURVIVORS=$((SURVIVORS+1))
   else
     echo "$name: killed"
