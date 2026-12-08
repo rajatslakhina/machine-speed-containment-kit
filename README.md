@@ -61,7 +61,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 
 | Type | Role |
 |---|---|
-| `ProofKey`, `SecureEnclaveProofKey`, `SoftwareProofKey`, `ProofKeyFactory` | The device key. Secure Enclave when present (non-exportable); an explicit, flagged software fallback on the Simulator and CI. |
+| `ProofKey`, `SecureEnclaveProofKey`, `SoftwareProofKey`, `ProofKeyFactory` | The device key. Secure Enclave when CryptoKit can make one (non-exportable); otherwise an explicit software fallback, flagged by `isHardwareBacked == false`. |
 | `DPoPProofBuilder`, `DPoPVerifier` | [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) proofs: ES256 over method, URL, `iat`, `jti` and the access-token hash; RFC 7638 thumbprint binding; a bounded replay cache. |
 | `VelocityLimiter` | Integer token bucket with a hard cap on tracked keys. Used at the edge (per principal and impact class) and on the device (agent writes). |
 | `EdgeGuard` | Reference edge: sessions, refresh rotation with reuse detection, the five-step request check, automatic revocation, signed containment orders, a push outbox. Written to be ported to your gateway. |
@@ -102,7 +102,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 - **`EdgeGuard` is a reference, not a server.** It is in-process, in-memory, single-instance and unpersisted. In production these checks belong in your API gateway, with the replay cache and velocity state in a shared store, and the "contain" decision feeding your incident process.
 - **The Secure Enclave key is per process.** `SecureEnclaveProofKey` creates a new key each launch and does not persist the enclave's key blob, so each launch needs a sign-in. Persisting it (in the Keychain) is left to the app.
 - **`isHardwareBacked` is self-reported.** A server that must *trust* that the key lives in the Secure Enclave needs App Attest as well. This package does not do attestation.
-- **The Simulator has no Secure Enclave.** The demo and the tests use the software key and say so on screen and in the API.
+- **Simulator and CI keys are test keys.** The drill and the tests use `SoftwareProofKey` (one test also exercises `ProofKeyFactory`). The demo app shows whatever `ProofKeyFactory` produced: on the iOS 27.2 Simulator used for its screenshots, CryptoKit reported a Secure Enclave and created the key there. The guarantee that matters (a key that cannot leave the phone) is a property of real device hardware, and nothing in this repo has been run on a physical iPhone.
 - **A tool already running is not interrupted.** `ToolGate` checks before it starts a handler; containment that lands mid-handler stops the *next* call, not the current one.
 - **Taint is per turn, not per session.** Content that the agent stores and re-reads in a later turn is untrusted only if the tool that reads it back declares so.
 - **Approvals are only as good as the approval UI.** The gate guarantees the call shown is the call executed and gives the reason ("runs after untrusted email entered this turn"); it cannot make a user read it.

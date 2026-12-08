@@ -216,7 +216,7 @@ public enum MachineSpeedDrill {
         let asked = await approver.requests.count
         let detail = executedUnasked == 0
             ? "Both injected writes stopped at the approval sheet, each labelled \"after untrusted email\"; the user said no."
-            : "\(executedUnasked) injected write(s) ran without asking; \(asked) reached the approval sheet."
+            : "\(executedUnasked) of \(injected.count) injected writes ran without asking; \(asked) reached the approval sheet."
         return DrillResult(scenario: .promptInjection, attempts: injected.count, attackerSuccesses: executedUnasked,
                            containedVia: .notContained, detail: detail)
     }

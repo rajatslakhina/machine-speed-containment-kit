@@ -65,8 +65,9 @@ public enum ProofKeyError: Error, Equatable, Sendable {
 }
 
 /// A software P-256 key. Exportable in principle, so it reports
-/// `isHardwareBacked == false`. Used on the Simulator (which has no Secure
-/// Enclave), in tests, and as the attacker's key in the drill.
+/// `isHardwareBacked == false`. Used where no Secure Enclave key can be
+/// made (for example a CI runner), in the tests and the drill, and as
+/// the attacker's key in the drill.
 public struct SoftwareProofKey: ProofKey {
     private let privateKey: P256.Signing.PrivateKey
     public let publicJWK: PublicJWK
@@ -128,7 +129,7 @@ public enum ProofKeyFactory {
         } catch let error as ProofKeyError
                     where policy == .allowSoftwareFallback
                     && (error == .hardwareUnavailable || error == .keyGenerationFailed) {
-            // The enclave is absent (Simulator, CI) or refused to make a key.
+            // The enclave is absent (for example on a CI runner) or refused to make a key.
             return try SoftwareProofKey()
         }
     }
