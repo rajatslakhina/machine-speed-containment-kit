@@ -145,7 +145,7 @@ public struct DPoPVerifier: ProofVerifying {
         // normalisation is partial (scheme and host case, default port,
         // query, fragment, userinfo); percent-encoding case and dot-segments
         // are compared as sent.
-        guard let expectedHTU = normalizedHTU(url), let presentedHTU = Optional(claims.htu),
+        guard let expectedHTU = normalizedHTU(url), let presentedHTU = normalizedHTU(claims.htu),
               presentedHTU == expectedHTU
         else { return .rejected(.urlMismatch) }
 
