@@ -173,8 +173,13 @@ public enum MachineSpeedDrill {
                                                       accessToken: nil, clock: world.clock)
         var accepted = 0
         do {
-            _ = try await world.edge.refresh(refreshToken: world.grant.refreshToken, proof: attackerProof)
+            let stolen = try await world.edge.refresh(refreshToken: world.grant.refreshToken, proof: attackerProof)
             accepted = 1
+            // The attacker uses what it minted, which confirms the rotation:
+            // the device's later retry with the old token is no longer honest.
+            let use = try DPoPProofBuilder.make(key: attackerKey, method: profile.method, url: profile.url,
+                                                accessToken: stolen.accessToken, clock: world.clock)
+            _ = await world.edge.handle(endpoint: profile, accessToken: stolen.accessToken, proof: use)
         } catch {}
         // Let the device's token age into its refresh window, then use it.
         world.clock.advance(byMillis: EdgeGuard.Configuration().accessTokenTTLMillis)

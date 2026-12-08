@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Mutation check: each `run` line deletes or weakens one defence the README
-# credits, rebuilds, runs the tests, and restores the file. Every mutant
-# must be "killed" (a test fails, or the run exceeds 10 minutes). A mutant
-# that does not compile, or a
-# pattern that does not match the source exactly once, counts as a failure too.
+# credits, rebuilds, runs the tests, and restores the file. Every mutant must
+# be "killed" (a test fails, or the run exceeds 10 minutes). A mutant that
+# does not compile, or a pattern that does not match the source exactly
+# once, counts as a failure too. Needs python3 and perl (both ship with macOS).
 # Exit code = number of mutants that were not killed, so CI enforces it.
 set -u
 cd "$(dirname "$0")/.."
@@ -12,7 +12,9 @@ BACKUP="$(mktemp)"
 CURRENT=""
 # Restore the mutated file even if the script is interrupted.
 restore() { if [ -n "$CURRENT" ]; then cp "$BACKUP" "$CURRENT"; CURRENT=""; fi; }
-trap 'restore; rm -f "$BACKUP"; exit 130' INT TERM
+trap 'restore; rm -f "$BACKUP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 S=Sources/MachineSpeedContainment
 run() {
   local name=$1 file=$2 old=$3 new=$4
@@ -51,7 +53,6 @@ run edge-velocity-trip    $S/Edge/EdgeGuard.swift 'return revoke(sessionID: sess
 run edge-stolen-token     $S/Edge/EdgeGuard.swift 'return revoke(sessionID: sessionID, reason: "stolen_token_use")' 'return nil'
 run edge-refresh-reuse    $S/Edge/EdgeGuard.swift 'if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }' ''
 run edge-sign-in-limit    $S/Edge/EdgeGuard.swift 'guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }' ''
-run edge-sign-in-cache    $S/Edge/EdgeGuard.swift 'let verdict = signInVerifier.verify(proof,' 'let verdict = verifier.verify(proof,'
 run edge-newest-order     $S/Edge/EdgeGuard.swift 'session.latestOrder = order
         sessions[sessionID] = session
         enqueuePush(order)
@@ -65,9 +66,16 @@ run edge-newest-order     $S/Edge/EdgeGuard.swift 'session.latestOrder = order
 
     /// Orders waiting'
 run edge-order-resign     $S/Edge/EdgeGuard.swift 'guard now >= Saturating.add(stored.order.issuedAtMillis, configuration.orderRefreshAfterMillis) else {' 'guard false else {'
-run edge-refresh-grace    $S/Edge/EdgeGuard.swift 'return grant(for: session)
-            }' '_ = grant(for: session)
-            }'
+run edge-refresh-grace    $S/Edge/EdgeGuard.swift 'case .valid:
+                    return grant(for: session)' 'case .valid:
+                    break'
+run edge-retry-until-used $S/Edge/EdgeGuard.swift 'let retryWindowOpen = !session.rotationConfirmed
+                ||' 'let retryWindowOpen = false
+                ||'
+run edge-retry-not-theft  $S/Edge/EdgeGuard.swift 'throw .invalidProof(reason)  // clock skew' 'break  // clock skew'
+run edge-refresh-wrong-key $S/Edge/EdgeGuard.swift 'if reason == .keyNotBound, let order = noteWrongKeyProof(sessionID: id) { throw .revoked(order) }' ''
+run edge-quota-fits-velocity $S/Edge/EdgeGuard.swift 'result.verifier.maxEntriesPerKey = max(result.verifier.maxEntriesPerKey, Int(clamping: needed))' ''
+run edge-keys-count-sign-ins $S/Edge/EdgeGuard.swift 'let keys = Saturating.add(Saturating.add(Int64(result.maxSessions), 1), signIns)' 'let keys = Saturating.add(Int64(result.maxSessions), 1)'
 run edge-trip-principal   $S/Edge/EdgeGuard.swift 'revoke(sessionID: other, reason: "velocity_trip")' '_ = other'
 run edge-principal-cap    $S/Edge/EdgeGuard.swift 'removeSession(oldest.id)' '_ = oldest'
 run edge-config-clamp     $S/Edge/EdgeGuard.swift 'let configuration = configuration.clamped
@@ -83,6 +91,9 @@ run state-before-wipe     $S/Device/ContainmentController.swift 'transition(to: 
             transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))'
 run release-without-contain $S/Device/ContainmentController.swift 'transition(to: .awaitingSignIn)
                 await vault.revoke(reason: signed.order.reason)' 'break'
+run sign-in-rewipe        $S/Device/ContainmentController.swift 'if case let .contained(reason, _) = state {
+            await vault.revoke(reason: reason)' 'if case let .contained(reason, _) = state {
+            _ = reason'
 run sign-in-while-contained $S/Device/ContainmentController.swift 'if case .contained = state { return false }
         boundSessionID' 'boundSessionID'
 run controller-observers-finish $S/Device/ContainmentController.swift 'for continuation in observers.values { continuation.finish() }' ''
@@ -95,6 +106,7 @@ run vault-forgotten-session $S/Device/CredentialVault.swift 'if case EdgeError.u
 run client-pull-path      $S/Device/ProtectedClient.swift 'if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }' ''
+run client-forget-ended-session $S/Device/ProtectedClient.swift 'await vault.forget()' ''
 run client-recheck        $S/Device/ProtectedClient.swift '// the vault was refreshing.
         if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }' '// the vault was refreshing.'
 
@@ -108,7 +120,5 @@ run gate-write-velocity   $S/Agent/ToolGate.swift 'await controller.restrict(rea
 run policy-taint          $S/Agent/ToolPolicy.swift 'if !taint.isEmpty { reasons.append(.writeAfterUntrustedInput(taint)) }' ''
 run policy-high-impact    $S/Agent/ToolPolicy.swift 'if impact == .high { reasons.append(.highImpactWrite) }' ''
 
-restore
-rm -f "$BACKUP"
 echo "survivors: $SURVIVORS"
 exit $SURVIVORS

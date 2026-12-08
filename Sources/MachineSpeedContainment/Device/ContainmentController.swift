@@ -99,8 +99,13 @@ public actor ContainmentController {
         transition(to: .normal)
         await vault.install(grant)
         // Reentrancy: a contain order for the new session could have landed
-        // during the await; it is newer and wins. Report the outcome.
-        if case .contained = state { return false }
+        // during the await. Its wipe was queued on the vault, but actors do
+        // not promise FIFO order, so it may have run *before* this install.
+        // Wipe again so the device never ends up contained with live tokens.
+        if case let .contained(reason, _) = state {
+            await vault.revoke(reason: reason)
+            return false
+        }
         return true
     }
 

@@ -37,10 +37,12 @@ public actor EdgeGuard {
         /// beyond it ends that principal's oldest live session, so one
         /// account cannot fill the session table.
         public var maxSessionsPerPrincipal: Int
-        /// How long after a rotation the previous refresh token is still
-        /// accepted, from the bound key only, and answered with the same
-        /// rotated grant. Covers a lost response and a retry; reuse outside
-        /// it, or from another key, revokes.
+        /// The previous refresh token stays acceptable, from the bound key
+        /// only, until the rotated grant is first used for a request, and in
+        /// any case for at least this long after the rotation. Such a retry
+        /// gets the same rotated grant back. Covers a lost response however
+        /// long the phone was offline; reuse after that, or from another
+        /// key, revokes.
         public var refreshGraceMillis: Int64
         /// A stored order older than this is re-signed with a fresh
         /// `issuedAtMillis` (same sequence) before it is served on the pull
@@ -107,8 +109,13 @@ public actor EdgeGuard {
             let perWindow = Saturating.multiply(Saturating.add(std.refillPerSecond, high.refillPerSecond), windowSeconds)
             let needed = Saturating.add(perWindow, Saturating.add(std.capacity, high.capacity))
             result.verifier.maxEntriesPerKey = max(result.verifier.maxEntriesPerKey, Int(clamping: needed))
-            result.verifier.maxTrackedKeys = max(result.verifier.maxTrackedKeys,
-                                                 Int(clamping: Saturating.add(Int64(result.maxSessions), 1)))
+            // Keys of sessions removed in the last proof window keep their
+            // entries until they expire, and every sign-in brings a new key:
+            // count the sign-in budget for one window on top of the sessions.
+            let signIns = Saturating.add(result.signInPolicy.capacity,
+                                         Saturating.multiply(result.signInPolicy.refillPerSecond, windowSeconds))
+            let keys = Saturating.add(Saturating.add(Int64(result.maxSessions), 1), signIns)
+            result.verifier.maxTrackedKeys = max(result.verifier.maxTrackedKeys, Int(clamping: keys))
             return result
         }
     }
@@ -143,15 +150,15 @@ public actor EdgeGuard {
         /// retry grace window.
         var previousRefreshToken: String?
         var rotatedAt: Int64
+        /// Set once the rotated grant has been used for a request; until
+        /// then a retry with the previous refresh token is honest.
+        var rotationConfirmed: Bool
         /// Issue order, for evicting a principal's oldest session.
         let issueNumber: UInt64
     }
 
     public let configuration: Configuration
     private var verifier: any ProofVerifying
-    /// Sign-in proofs get their own cache, so a flood of sign-ins can never
-    /// fill the cache that existing sessions' requests depend on.
-    private var signInVerifier: DPoPVerifier
     private var signInLimiter: VelocityLimiter<String>
     private var standardLimiter: VelocityLimiter<VelocityKey>
     private var highImpactLimiter: VelocityLimiter<VelocityKey>
@@ -177,7 +184,6 @@ public actor EdgeGuard {
         self.configuration = configuration
         self.clock = clock
         self.verifier = verifier ?? DPoPVerifier(configuration: configuration.verifier)
-        signInVerifier = DPoPVerifier(configuration: configuration.verifier)
         signInLimiter = VelocityLimiter(policy: configuration.signInPolicy)
         standardLimiter = VelocityLimiter(policy: configuration.standardPolicy)
         highImpactLimiter = VelocityLimiter(policy: configuration.highImpactPolicy)
@@ -198,7 +204,7 @@ public actor EdgeGuard {
     public func issueSession(principal: String, scopes: Set<Scope>, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }
-        let verdict = signInVerifier.verify(proof, method: "POST", url: configuration.tokenURL,
+        let verdict = verifier.verify(proof, method: "POST", url: configuration.tokenURL,
                                       accessToken: nil, boundThumbprint: nil, nowMillis: now)
         let thumbprint: String
         switch verdict {
@@ -231,6 +237,7 @@ public actor EdgeGuard {
             wrongKeyProofs: 0,
             previousRefreshToken: nil,
             rotatedAt: now,
+            rotationConfirmed: true,
             issueNumber: issueCounter
         )
         sessions[session.id] = session
@@ -256,18 +263,24 @@ public actor EdgeGuard {
         if session.revocation != nil, let order = servedOrder(sessionID: id) { throw .revoked(order) }
 
         guard refreshToken == session.refreshToken else {
-            // A retry of the last rotation, from the bound key, inside the
-            // grace window: answer idempotently with the current grant.
-            let isRecentPrevious = refreshToken == session.previousRefreshToken
-                && now <= Saturating.add(session.rotatedAt, configuration.refreshGraceMillis)
-            if isRecentPrevious,
-               case .valid = verifier.verify(proof, method: "POST", url: configuration.tokenURL, accessToken: nil,
-                                             boundThumbprint: session.thumbprint, nowMillis: now) {
-                return grant(for: session)
+            // A retry of the last rotation whose result was never used (a
+            // lost response), or one inside the grace window: from the bound
+            // key it gets the current grant back; from another key it is theft.
+            let retryWindowOpen = !session.rotationConfirmed
+                || now <= Saturating.add(session.rotatedAt, configuration.refreshGraceMillis)
+            if refreshToken == session.previousRefreshToken, retryWindowOpen {
+                switch verifier.verify(proof, method: "POST", url: configuration.tokenURL, accessToken: nil,
+                                       boundThumbprint: session.thumbprint, nowMillis: now) {
+                case .valid:
+                    return grant(for: session)
+                case .rejected(.keyNotBound):
+                    break  // another key holds this token: revoke below
+                case let .rejected(reason):
+                    throw .invalidProof(reason)  // clock skew, full cache…: not evidence of theft
+                }
             }
-            // Otherwise this is reuse. It is checked before (or regardless
-            // of) the proof: holding a retired refresh token outside a retry
-            // means the credential leaked, whichever key signs.
+            // Otherwise this is reuse: holding a retired refresh token outside
+            // an honest retry means the credential leaked, whichever key signs.
             if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }
             throw .revocationFailed
         }
@@ -285,6 +298,7 @@ public actor EdgeGuard {
         sessionByAccessToken[session.accessToken] = nil
         session.previousRefreshToken = session.refreshToken
         session.rotatedAt = now
+        session.rotationConfirmed = false
         session.retiredRefreshTokens.append(session.refreshToken)
         if session.retiredRefreshTokens.count > Self.retiredRefreshTokensKept,
            let dropped = session.retiredRefreshTokens.first {
@@ -304,7 +318,7 @@ public actor EdgeGuard {
 
     public func handle(endpoint: EdgeEndpoint, accessToken: String, proof: String) -> EdgeResponse {
         let now = clock.nowMillis()
-        guard let id = sessionByAccessToken[accessToken], let session = sessions[id] else {
+        guard let id = sessionByAccessToken[accessToken], var session = sessions[id] else {
             return .unauthorized(.unknownToken)
         }
         if session.revocation != nil, let order = servedOrder(sessionID: id) { return .revoked(order) }
@@ -315,6 +329,13 @@ public actor EdgeGuard {
         if case let .rejected(reason) = verdict {
             if reason == .keyNotBound, let order = noteWrongKeyProof(sessionID: id) { return .revoked(order) }
             return .unauthorized(.invalidProof(reason))
+        }
+
+        // The bound key used the rotated access token: the rotation is
+        // confirmed, so the previous refresh token is now retired for good.
+        if !session.rotationConfirmed {
+            session.rotationConfirmed = true
+            sessions[id] = session
         }
 
         guard session.scopes.contains(endpoint.requiredScope) else { return .forbidden }

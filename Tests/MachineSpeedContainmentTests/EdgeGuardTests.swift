@@ -150,10 +150,14 @@ final class EdgeGuardTests: XCTestCase {
         }
     }
 
-    func testRetiredRefreshTokenAfterTheGraceWindowRevokesTheSession() async throws {
+    /// Once the rotated grant has been used and the grace window is over,
+    /// the previous token is retired for good: presenting it revokes.
+    func testPreviousTokenAfterTheRotationWasUsedAndGraceEndedRevokes() async throws {
         let edge = makeEdge()
         let grant = try await signIn(edge)
-        _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        let rotated = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        let used = try await call(edge, MachineSpeedDrill.profile, rotated)
+        XCTAssertEqual(used, .ok)
         clock.advance(byMillis: 30_001)
         do {
             _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
@@ -178,6 +182,54 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertFalse(revoked)
         let response = try await call(edge, MachineSpeedDrill.profile, rotated)
         XCTAssertEqual(response, .ok)
+    }
+
+    /// A phone that lost the response and came back online minutes later:
+    /// the rotated grant was never used, so the bound-key retry is honest.
+    func testBoundKeyRetryMinutesLaterBeforeTheRotationIsUsedIsIdempotent() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let rotated = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        clock.advance(byMillis: 290_000)  // ~5 minutes, still inside the access TTL of the rotated grant
+        let retried = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        XCTAssertEqual(retried, rotated)
+        let revoked = await edge.isRevoked(sessionID: grant.sessionID)
+        XCTAssertFalse(revoked)
+    }
+
+    /// On the retry path only a wrong-key proof is evidence of theft; a
+    /// skewed clock is just an invalid proof.
+    func testRetryWithAStaleProofIsRefusedNotRevoked() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        let stale = try refreshProof()
+        clock.advance(byMillis: 120_000)
+        do {
+            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: stale)
+            XCTFail("a stale proof must be refused")
+        } catch {
+            XCTAssertEqual(error, .invalidProof(.outsideTimeWindow))
+        }
+        let revoked = await edge.isRevoked(sessionID: grant.sessionID)
+        XCTAssertFalse(revoked)
+    }
+
+    func testWrongKeyRefreshesCountTowardTheStolenTokenThreshold() async throws {
+        let edge = makeEdge(.init(stolenTokenThreshold: 3))
+        let grant = try await signIn(edge)
+        var outcomes: [EdgeError] = []
+        for _ in 0..<3 {
+            let thiefProof = try refreshProof(try SoftwareProofKey())
+            do {
+                _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: thiefProof)
+            } catch {
+                outcomes.append(error)
+            }
+        }
+        XCTAssertEqual(outcomes.count, 3)
+        XCTAssertEqual(outcomes.first, .invalidProof(.keyNotBound))
+        guard outcomes.count == 3, case .revoked = outcomes[2] else { return XCTFail("\(outcomes)") }
     }
 
     func testPreviousTokenFromAnotherKeyInsideTheGraceWindowRevokes() async throws {
@@ -229,27 +281,33 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertEqual(response, .ok)
     }
 
-    /// Sign-in proofs live in their own verifier. A flood of fresh-key
-    /// sign-ins fills the *sign-in* key table, never the one existing
-    /// sessions' requests use: a session that has been idle past the proof
-    /// window (its key's entries expired) still gets back in.
-    func testSignInProofsUseTheirOwnKeyTable() async throws {
-        // maxSessions 49 lets the key tables be 50 (raised to at least maxSessions + 1).
-        let edge = makeEdge(.init(maxSessions: 49, signInPolicy: .init(capacity: 10_000, refillPerSecond: 0),
-                                  verifier: .init(maxTrackedKeys: 50)))
-        let grant = try await signIn(edge)
-        let first = try await call(edge, MachineSpeedDrill.profile, grant)
+    /// The key table is sized for live sessions *plus* one proof window
+    /// of sign-ins: keys of sessions that were just replaced keep their
+    /// entries until they expire, and must not crowd out an idle victim.
+    func testKeyTableCountsSignInChurn() async throws {
+        let edge = makeEdge(.init(maxSessions: 10, maxSessionsPerPrincipal: 1,
+                                  signInPolicy: .init(capacity: 30, refillPerSecond: 0),
+                                  verifier: .init(maxTrackedKeys: 1)))
+        let victim = try await signIn(edge)
+        let first = try await call(edge, MachineSpeedDrill.profile, victim)
         XCTAssertEqual(first, .ok)
-        clock.advance(byMillis: 61_000)  // the victim's proofs expire
-        var refused = 0
-        for _ in 0..<200 {
+        clock.advance(byMillis: 61_000)  // the victim's entries expire
+        for _ in 0..<29 {
             let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
                                                   url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
-            do { _ = try await edge.issueSession(principal: "flood", scopes: [], proof: proof) } catch { refused += 1 }
+            _ = try await edge.issueSession(principal: "churn", scopes: [], proof: proof)
         }
-        XCTAssertEqual(refused, 150, "the sign-in key table holds 50 live keys; the flood fills it")
-        let response = try await call(edge, MachineSpeedDrill.profile, grant)
+        let response = try await call(edge, MachineSpeedDrill.profile, victim)
         XCTAssertEqual(response, .ok)
+    }
+
+    /// EdgeGuard raises the per-key quota to cover everything the velocity
+    /// budget allows within the proof window.
+    func testPerKeyQuotaIsRaisedToFitTheVelocityBudget() async {
+        let edge = makeEdge(.init(verifier: .init(maxEntriesPerKey: 1)))
+        let configuration = await edge.configuration
+        // (20 + 1 refills/s) × 61 s + (60 + 5) burst = 1,346
+        XCTAssertEqual(configuration.verifier.maxEntriesPerKey, 1_346)
     }
 
     func testPullPathServesTheNewestOrder() async throws {

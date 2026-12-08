@@ -43,6 +43,8 @@ public actor ProtectedClient {
             return .blockedLocally("revoked: \(reason)")
         } catch VaultError.signedOut {
             return .needsSignIn
+        } catch VaultError.proofFailed {
+            return .blockedLocally("the device key could not sign a proof")
         } catch {
             return .blockedLocally("refresh failed; try again")
         }
@@ -53,7 +55,11 @@ public actor ProtectedClient {
         if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }
-        if case .unauthorized(.unknownToken) = response { return .needsSignIn }
+        if case .unauthorized(.unknownToken) = response {
+            // The server has forgotten this session: drop the grant too.
+            await vault.forget()
+            return .needsSignIn
+        }
         return response.isOK ? .ok : .refused(response)
     }
 

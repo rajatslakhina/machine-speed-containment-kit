@@ -159,6 +159,43 @@ final class ContainmentControllerTests: XCTestCase {
         guard case .contained = state else { return XCTFail("\(state)") }
     }
 
+    /// Same race against a real vault, with the wipe scheduled *before* the
+    /// install: the device must still end up with no credentials.
+    func testContainDuringSignInLeavesTheRealVaultWipedEvenIfTheWipeRunsFirst() async throws {
+        let clock = ManualClock()
+        let edge = EdgeGuard(clock: clock)
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: InProcessTokenRefresher(edge: edge),
+                                    clock: clock, tokenURL: MachineSpeedDrill.tokenURL)
+        let grant = try await edge.issueSession(principal: "p", scopes: [], proof: try await vault.signInProof())
+        let orderValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        let store = ReorderingStore(vault: vault)
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: store, verifier: verifier, clock: clock)
+        await store.onNextInstall { _ = await controller.apply(order) }
+        let signedIn = await controller.signIn(grant)
+        XCTAssertFalse(signedIn)
+        let phase = await vault.phase
+        XCTAssertEqual(phase, .revoked(reason: "manual"))
+    }
+
+    /// The server ended the session (here: a newer sign-in beyond the
+    /// per-principal cap). The next call says "sign in" and drops the grant.
+    func testSessionEndedByTheServerAsksForSignInAndDropsTheGrant() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        for _ in 0..<5 {
+            let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
+                                                  url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: world.clock)
+            _ = try await world.edge.issueSession(principal: "user-42", scopes: [], proof: proof)
+        }
+        let result = await world.client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .needsSignIn)
+        let phase = await world.vault.phase
+        XCTAssertEqual(phase, .signedOut)
+        let state = await world.controller.state
+        XCTAssertEqual(state, .normal)
+    }
+
     /// A release lands while the contain path awaits the wipe: the newer
     /// order wins and the contain call reports the final state.
     func testReleaseDuringTheContainWipeWins() async throws {

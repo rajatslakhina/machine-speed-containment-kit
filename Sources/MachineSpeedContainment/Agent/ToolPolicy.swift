@@ -97,7 +97,10 @@ public protocol ToolPolicy: Sendable {
 /// - contained (or awaiting sign-in): deny everything;
 /// - restricted: deny writes, allow reads;
 /// - reads: allow (reading is how untrusted content gets in, but reading
-///   alone changes nothing);
+///   alone changes nothing). **Register a tool as a write if the model
+///   chooses where it sends data** (fetch this URL, search for this
+///   string): such a "read" can carry private data out after an
+///   injection, so it must go through the same approval as a write;
 /// - high-impact writes: always ask, and say why;
 /// - standard writes: ask only when the turn is tainted.
 ///

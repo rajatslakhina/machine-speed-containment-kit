@@ -73,6 +73,10 @@ public actor CredentialVault: CredentialStore {
     private var generation: UInt64 = 0
     private var refreshTask: Task<TokenGrant, any Error>?
     private var refreshTaskGeneration: UInt64 = 0
+    /// Identifies the in-flight refresh, so a late waiter never clears a
+    /// newer one. Wrap-around after 2^64 refreshes is unreachable and
+    /// harmless (only equality is compared).
+    private var refreshTaskID: UInt64 = 0
     /// Callers currently suspended on a refresh. Internal, for tests that
     /// must know every caller is waiting before letting the refresh finish.
     private(set) var refreshWaiters = 0
@@ -144,6 +148,16 @@ public actor CredentialVault: CredentialStore {
         }
     }
 
+    /// Drops the grant without marking the vault revoked: the server no
+    /// longer knows this session (expired, pruned, or ended by a newer
+    /// sign-in), which is not containment. The next call needs a sign-in.
+    public func forget() {
+        generation &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        grant = nil
+    }
+
     /// Wipes every credential. Idempotent; the first reason wins.
     public func revoke(reason: String) {
         generation &+= 1
@@ -163,8 +177,10 @@ public actor CredentialVault: CredentialStore {
 
         let startedUnder = generation
         let task: Task<TokenGrant, any Error>
+        let taskID: UInt64
         if let inFlight = refreshTask, refreshTaskGeneration == startedUnder {
             task = inFlight
+            taskID = refreshTaskID
         } else {
             let proof: String
             do {
@@ -175,6 +191,8 @@ public actor CredentialVault: CredentialStore {
             let refresher = self.refresher
             let refreshToken = current.refreshToken
             task = Task { try await refresher.refresh(refreshToken: refreshToken, proof: proof) }
+            refreshTaskID &+= 1
+            taskID = refreshTaskID
             refreshTask = task
             refreshTaskGeneration = startedUnder
         }
@@ -194,7 +212,7 @@ public actor CredentialVault: CredentialStore {
             if grant != nil { throw GrantSuperseded() }
             throw VaultError.signedOut
         }
-        if refreshTaskGeneration == startedUnder { refreshTask = nil }
+        if refreshTaskID == taskID { refreshTask = nil }
         switch result {
         case let .success(newGrant):
             grant = newGrant

@@ -118,3 +118,25 @@ actor CountingTransport: EdgeTransport {
         return .ok
     }
 }
+
+/// Wraps a real vault and, inside `install`, runs an action *before*
+/// forwarding: this reproduces an actor scheduling a queued `revoke` ahead
+/// of the `install` it was queued behind.
+actor ReorderingStore: CredentialStore {
+    let vault: CredentialVault
+    private var beforeInstall: (@Sendable () async -> Void)?
+
+    init(vault: CredentialVault) { self.vault = vault }
+
+    func onNextInstall(_ action: @escaping @Sendable () async -> Void) { beforeInstall = action }
+
+    func install(_ grant: TokenGrant) async {
+        if let action = beforeInstall {
+            beforeInstall = nil
+            await action()
+        }
+        await vault.install(grant)
+    }
+
+    func revoke(reason: String) async { await vault.revoke(reason: reason) }
+}

@@ -143,8 +143,9 @@ final class DPoPTests: XCTestCase {
         let crafted = try craftProof(header: ["typ": "dpop+jwt", "alg": "ES256", "jwk": header], claims: claims, key: key)
         let verdict = verifier.verify(crafted, method: "GET", url: profileURL, accessToken: "tok",
                                       boundThumbprint: nil, nowMillis: clock.nowMillis())
-        XCTAssertTrue(verdict == .valid(thumbprint: jwk.thumbprint) || verdict == .rejected(.badSignature),
-                      "got \(verdict)")
+        // Foundation decodes the respelling to the same key on this
+        // toolchain; the verifier must then report the canonical thumbprint.
+        XCTAssertEqual(verdict, .valid(thumbprint: jwk.thumbprint))
     }
 
     func testTamperedClaimsFailSignature() throws {
@@ -242,7 +243,27 @@ final class DPoPTests: XCTestCase {
         let restored = try SecureEnclaveProofKey(dataRepresentation: original.dataRepresentation)
         XCTAssertEqual(restored.publicJWK, original.publicJWK)
         XCTAssertThrowsError(try SecureEnclaveProofKey(dataRepresentation: Data([1, 2, 3])))
-        XCTAssertEqual(PublicJWK(p256: P256.Signing.PrivateKey().publicKey)?.crv, "P-256")
+        let cryptoKitKey = P256.Signing.PrivateKey().publicKey
+        let jwk = try XCTUnwrap(PublicJWK(p256: cryptoKitKey))
+        let x963 = cryptoKitKey.x963Representation
+        XCTAssertEqual(x963.count, 65)
+        guard x963.count == 65 else { return }
+        XCTAssertEqual(jwk.x, Base64URL.encode(x963.subdata(in: 1..<33)))
+        XCTAssertEqual(jwk.y, Base64URL.encode(x963.subdata(in: 33..<65)))
+    }
+
+    /// The factory is exercised on every machine: with fallback allowed it
+    /// never throws, and the flag says honestly which kind it made.
+    func testFactoryReportsWhichKindOfKeyItMade() throws {
+        let deviceKey = try ProofKeyFactory.makeDeviceKey(policy: .allowSoftwareFallback)
+        let enclaveWorks = SecureEnclave.isAvailable && (try? SecureEnclaveProofKey()) != nil
+        XCTAssertEqual(deviceKey.isHardwareBacked, enclaveWorks)
+        XCTAssertEqual(deviceKey is SecureEnclaveProofKey, enclaveWorks)
+        if enclaveWorks {
+            XCTAssertNoThrow(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware))
+        } else {
+            XCTAssertThrowsError(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware))
+        }
     }
 
     func testSecureEnclaveKeySignsVerifiableProofsOrRequireHardwareThrows() throws {

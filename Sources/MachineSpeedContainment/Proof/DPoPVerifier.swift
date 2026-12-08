@@ -141,7 +141,10 @@ public struct DPoPVerifier: ProofVerifying {
         guard publicKey.isValidSignature(signature, for: signingInput) else { return .rejected(.badSignature) }
 
         guard claims.htm == method.uppercased() else { return .rejected(.methodMismatch) }
-        // RFC 9449 §4.3: compare htu after normalising both sides.
+        // RFC 9449 §4.3: compare htu after normalising both sides. The
+        // normalisation is partial (scheme and host case, default port,
+        // query, fragment, userinfo); percent-encoding case and dot-segments
+        // are compared as sent.
         guard let expectedHTU = normalizedHTU(url), let presentedHTU = normalizedHTU(claims.htu),
               presentedHTU == expectedHTU
         else { return .rejected(.urlMismatch) }
