@@ -14,7 +14,7 @@ This Swift package does all three, on the device and at its API edge, and it shi
 | 200 high-impact calls in 2 s from a compromised session | 200 accepted | **5** (the configured burst), then contained |
 | Prompt injection in an email asks the agent to forward the inbox and send money | the forward runs silently | **both stop at an approval sheet** |
 
-Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **46 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one defence this README credits, and fails unless a test catches every one.
+Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **52 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one of the defences this README credits, and fails unless a test catches every one. (Not every sentence below has its own mutant; the script lists exactly which defences do.)
 
 Demo app: (added after the companion repo is pushed — see below)
 
@@ -89,7 +89,8 @@ This package treats those as one system problem: credentials, edge policy, clien
 **Reentrancy is handled, not hoped away.** Every `await` inside an actor is a point where the world can change:
 - `CredentialVault` bumps a generation counter on every phase change and only applies a refresh result if the generation it started under is still current. `testRevocationDuringRefreshIsNotUndoneByTheRefreshResult` holds a refresh open, revokes, then releases it.
 - `ToolGate` checks the controller's transition counter and decides again after the approval sheet returns. If containment changed at all while the sheet was open (even contained and then back to normal), or the turn took in new untrusted content, the stale "yes" is voided (`contextChangedDuringApproval`).
-- `ProtectedClient` re-checks containment after the vault's refresh suspension (`testProtectedClientRechecksContainmentAfterRefresh`).
+- `ProtectedClient` re-checks containment after the vault's refresh suspension (`testProtectedClientRechecksContainmentAfterRefresh`). A request that was in flight while a refresh or a new sign-in replaced its token gets `.unknownToken`; the client drops the grant only if it still holds that token, and otherwise retries once with the new one (`testRequestInFlightAcrossARefreshRetriesInsteadOfSigningOut`).
+- Every containment wipe is **scoped to the order's session**, so a wipe that the vault actor runs late (actors do not promise FIFO order) can never destroy a grant installed by a later sign-in (`testLateReleaseWipeDoesNotDestroyALaterSignIn`, `testContainDuringSignInLeavesTheRealVaultWipedEvenIfTheWipeRunsFirst`). Sign-ins are serialised: an overlapping one is refused.
 
 **Coarse taint, on purpose.** Once any untrusted content enters an agent turn, every later write in that turn is treated as possibly steered and asks for approval; high-impact writes always ask. Provenance comes from the tool declaration the app registers (`read_email` declares `.untrusted(.email)`), never from the model. *Rejected:* fine-grained data-flow tracking of which tokens influenced which argument. With an LLM in the loop that cannot be done reliably, and a policy that pretends otherwise is the one an injected instruction walks around. The cost is more approval prompts in turns that read outside content.
 
@@ -99,7 +100,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 - `EdgeGuard` sizes both from the rest of its policy: the per-key quota is raised to cover everything the velocity budget allows within the proof window, and the key table to cover every session plus one proof window of sign-ins (keys of just-replaced sessions keep their entries until they expire);
 - sign-in, which accepts keys nobody has seen, sits behind a token-endpoint rate limit (`signInPolicy`), and one principal can hold at most `maxSessionsPerPrincipal` live sessions (signing in beyond it ends the oldest).
 
-**Bounded everything.** The replay caches, the velocity tables, the session table, the push outbox, the retired refresh tokens and the open agent turns all have hard caps. When the velocity table is full it first drops buckets that have refilled completely (lossless), then evicts the one closest to full; each such eviction can hand that principal one extra burst.
+**Bounded everything.** The replay caches, the velocity tables, the session table, the push outbox, the retired refresh tokens and the open agent turns all have hard caps. Bounded is not small: with the defaults the replay caches may hold up to 20,000 keys × 1,500 proofs = 30 million entries (several GB) in the worst case, so size `maxSessions` and the velocity policy for your fleet. When the velocity table is full it first drops buckets that have refilled completely (lossless), then evicts the one closest to full; each such eviction can hand that principal one extra burst.
 
 **No trapping arithmetic.** All time and budget maths goes through saturating helpers (`Saturating`), including `Double` → `Int64` conversion. Configuration values are clamped when an `EdgeGuard`, `DPoPVerifier`, `VelocityLimiter` or `ToolGate` is created, including fields set to hostile values after the configuration was built (`testOutOfRangeConfigurationSetAfterInitDoesNotTrap`). Hostile `iat` values of `Int64.max` and `Int64.min` are rejected, not crashed on.
 
@@ -118,7 +119,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 - **`issueSession` assumes the user already authenticated.** Passwords, passkeys and SSO are not modelled. Its rate limit is one global bucket, so a flood of sign-ins can block *other people's sign-ins* (never existing sessions); a real token endpoint keys the limit per client (IP, device attestation). The session table can likewise fill with live sessions from many principals; sign-in then fails with `.sessionTableFull` until sessions expire (pruning is O(n) and runs only when the table is full).
 - **A velocity trip ends every live session of that principal,** because the budget is per principal. A burst from one hijacked session therefore also signs out the user's other devices, by design.
 - **The per-principal session cap can be used to sign other devices out.** Anyone holding the account's primary credentials can sign in `maxSessionsPerPrincipal` times and end the user's other sessions; those devices see `.needsSignIn` (no order, no containment).
-- **Refused requests still use the key's replay quota.** A proof is recorded once it is verified, before scope and velocity are checked, so a client that hammers through 429s can fill its own quota and be refused with `.replayCacheFull` for up to a minute. Clients should back off on 429.
+- **Refused requests still use the key's replay quota.** A proof is recorded once it is verified, before scope and velocity are checked, so a client that hammers through 429s can fill its own quota and be refused with `.replayCacheFull` for about a minute (the proof window plus allowed clock skew). Clients should back off on 429.
 - **Revoked sessions are eventually pruned.** When the session table fills, revoked sessions are dropped first; after that the pull path answers `.unknownToken` with no order, and the device signs in again.
 - **A contained device makes no authenticated calls,** so the release reaches it by silent push. An app that must recover without push needs a status endpoint to poll; that is not modelled here.
 - **A session the server has forgotten is not containment.** When the server no longer knows the access token or the refresh token, `ProtectedClient` returns `.needsSignIn` and the vault drops the grant; the app shows sign-in.
@@ -139,7 +140,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 ## Install
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.1.0")
+.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "2.2.0")
 ```
 
 ```swift
@@ -180,16 +181,9 @@ await gate.register(ToolSpec(name: "transfer", effect: .write(.high), outputProv
 git clone https://github.com/rajatslakhina/machine-speed-containment-kit.git
 cd machine-speed-containment-kit
 swift test
-bash scripts/mutation-check.sh   # 46 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
+bash scripts/mutation-check.sh   # 52 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
 ```
 
 ## Verification
 
-What was actually run, and what it showed (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):
-
-- **Clean build:** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
-- **Tests:** `swift test` runs **124 tests, 0 failures**.
-- **Mutation check:** `scripts/mutation-check.sh` builds and tests 46 mutants; **all 46 are killed** (a test fails for each).
-- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner: build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. On the commit that introduced the 124-test suite, the CI log shows "Executed 124 tests, with 0 failures", 46 mutants "killed" and "survivors: 0". The iOS Simulator build job of that run was cancelled by GitHub for lack of macOS runner capacity and has been re-run; the Actions tab shows its result. (The same build also runs locally, and the demo app builds against this release for the Simulator.)
-- **Simulator:** this package has no app of its own. The companion demo app (linked at the top) was built against a tagged release of this package resolved from GitHub, launched on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run.
-- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
+VERIFICATION_PLACEHOLDER

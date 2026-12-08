@@ -256,9 +256,9 @@ final class EdgeGuardTests: XCTestCase {
         }
     }
 
-    /// Sign-in accepts keys nobody has seen, so it is rate-limited and has
-    /// its own replay cache: a flood of fresh-key sign-ins cannot lock an
-    /// existing session out.
+    /// Sign-in accepts keys nobody has seen, so it is rate-limited, and the
+    /// key table is sized for a window of sign-ins: a flood of fresh-key
+    /// sign-ins cannot lock an existing session out.
     func testSignInFloodCannotLockOutAnExistingSession() async throws {
         let edge = makeEdge()
         let grant = try await signIn(edge)
@@ -291,12 +291,16 @@ final class EdgeGuardTests: XCTestCase {
         let victim = try await signIn(edge)
         let first = try await call(edge, MachineSpeedDrill.profile, victim)
         XCTAssertEqual(first, .ok)
-        clock.advance(byMillis: 61_000)  // the victim's entries expire
+        clock.advance(byMillis: 62_000)  // past iat + maxAge + 1: the victim's entries have expired
+        var issued = 0
         for _ in 0..<29 {
             let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
                                                   url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
-            _ = try await edge.issueSession(principal: "churn", scopes: [], proof: proof)
+            if (try? await edge.issueSession(principal: "churn", scopes: [], proof: proof)) != nil { issued += 1 }
         }
+        XCTAssertEqual(issued, 29)
+        // The assertion that matters: the idle victim, whose key is now
+        // "new" to the table, is not crowded out by the churned keys.
         let response = try await call(edge, MachineSpeedDrill.profile, victim)
         XCTAssertEqual(response, .ok)
     }
@@ -306,8 +310,8 @@ final class EdgeGuardTests: XCTestCase {
     func testPerKeyQuotaIsRaisedToFitTheVelocityBudget() async {
         let edge = makeEdge(.init(verifier: .init(maxEntriesPerKey: 1)))
         let configuration = await edge.configuration
-        // (20 + 1 refills/s) × 61 s + (60 + 5) burst = 1,346
-        XCTAssertEqual(configuration.verifier.maxEntriesPerKey, 1_346)
+        // (20 + 1 refills/s) × 66 s (60 s age + 5 s skew + 1) + (60 + 5) burst = 1,451
+        XCTAssertEqual(configuration.verifier.maxEntriesPerKey, 1_451)
     }
 
     func testPullPathServesTheNewestOrder() async throws {

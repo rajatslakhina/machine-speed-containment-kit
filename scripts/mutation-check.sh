@@ -75,6 +75,7 @@ run edge-retry-until-used $S/Edge/EdgeGuard.swift 'let retryWindowOpen = !sessio
 run edge-retry-not-theft  $S/Edge/EdgeGuard.swift 'throw .invalidProof(reason)  // clock skew' 'break  // clock skew'
 run edge-refresh-wrong-key $S/Edge/EdgeGuard.swift 'if reason == .keyNotBound, let order = noteWrongKeyProof(sessionID: id) { throw .revoked(order) }' ''
 run edge-quota-fits-velocity $S/Edge/EdgeGuard.swift 'result.verifier.maxEntriesPerKey = max(result.verifier.maxEntriesPerKey, Int(clamping: needed))' ''
+run edge-window-includes-skew $S/Edge/EdgeGuard.swift 'let windowMillis = Saturating.add(result.verifier.maxAgeMillis, result.verifier.maxSkewMillis)' 'let windowMillis = result.verifier.maxAgeMillis'
 run edge-keys-count-sign-ins $S/Edge/EdgeGuard.swift 'let keys = Saturating.add(Saturating.add(Int64(result.maxSessions), 1), signIns)' 'let keys = Saturating.add(Int64(result.maxSessions), 1)'
 run edge-trip-principal   $S/Edge/EdgeGuard.swift 'revoke(sessionID: other, reason: "velocity_trip")' '_ = other'
 run edge-principal-cap    $S/Edge/EdgeGuard.swift 'removeSession(oldest.id)' '_ = oldest'
@@ -85,20 +86,24 @@ run edge-config-clamp     $S/Edge/EdgeGuard.swift 'let configuration = configura
 run order-signature       $S/Edge/ContainmentOrder.swift 'guard publicKeys.contains(where: { $0.isValidSignature(signature, for: order.canonicalBytes) }) else {
             return .badSignature
         }' ''
+run order-too-old         $S/Edge/ContainmentOrder.swift 'guard order.issuedAtMillis >= Saturating.subtract(nowMillis, maxAgeMillis) else { return .tooOld }' ''
+run order-wrong-session   $S/Edge/ContainmentOrder.swift 'guard let expectedSessionID, order.sessionID == expectedSessionID else { return .wrongSession }' 'guard true else { return .wrongSession }'
 run order-sequence        $S/Edge/ContainmentOrder.swift 'guard order.sequence > lastAppliedSequence else { return .staleSequence }' ''
 run state-before-wipe     $S/Device/ContainmentController.swift 'transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))
-            await vault.revoke(reason: signed.order.reason)' 'await vault.revoke(reason: signed.order.reason)
+            await vault.revoke(sessionID: signed.order.sessionID, reason: signed.order.reason)' 'await vault.revoke(sessionID: signed.order.sessionID, reason: signed.order.reason)
             transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))'
 run release-without-contain $S/Device/ContainmentController.swift 'transition(to: .awaitingSignIn)
-                await vault.revoke(reason: signed.order.reason)' 'break'
+                await vault.revoke(sessionID: signed.order.sessionID, reason: signed.order.reason)' 'break'
 run sign-in-rewipe        $S/Device/ContainmentController.swift 'if case let .contained(reason, _) = state {
-            await vault.revoke(reason: reason)' 'if case let .contained(reason, _) = state {
+            await vault.revoke(sessionID: grant.sessionID, reason: reason)' 'if case let .contained(reason, _) = state {
             _ = reason'
 run sign-in-while-contained $S/Device/ContainmentController.swift 'if case .contained = state { return false }
         boundSessionID' 'boundSessionID'
 run controller-observers-finish $S/Device/ContainmentController.swift 'for continuation in observers.values { continuation.finish() }' ''
 
 # Device credentials and client (CredentialVault, ProtectedClient)
+run vault-scoped-wipe     $S/Device/CredentialVault.swift 'if let current = grant, current.sessionID != sessionID { return }' ''
+run sign-in-serialised    $S/Device/ContainmentController.swift 'guard !signInInProgress else { return false }' ''
 run vault-generation      $S/Device/CredentialVault.swift 'guard generation == startedUnder else {' 'guard true else {'
 run vault-single-flight   $S/Device/CredentialVault.swift 'if let inFlight = refreshTask, refreshTaskGeneration == startedUnder {' 'if false, let inFlight = refreshTask, refreshTaskGeneration == startedUnder {'
 run vault-superseded-retry $S/Device/CredentialVault.swift 'if grant != nil { throw GrantSuperseded() }' ''
@@ -106,15 +111,16 @@ run vault-forgotten-session $S/Device/CredentialVault.swift 'if case EdgeError.u
 run client-pull-path      $S/Device/ProtectedClient.swift 'if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }' ''
-run client-forget-ended-session $S/Device/ProtectedClient.swift 'await vault.forget()' ''
+run client-forget-only-own-token $S/Device/ProtectedClient.swift 'if await vault.forget(ifAccessToken: authorization.accessToken) { return .needsSignIn }' 'await vault.forget(); return .needsSignIn'
+run client-retry-replaced-token $S/Device/ProtectedClient.swift 'return retryOnce ? await call(endpoint, retryOnce: false) : .refused(response)' 'return .refused(response)'
 run client-recheck        $S/Device/ProtectedClient.swift '// the vault was refreshing.
         if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }' '// the vault was refreshing.'
 
 # Agent tools (ToolGate)
 run gate-redecide         $S/Agent/ToolGate.swift 'guard second == first else { return .denied(.contextChangedDuringApproval) }' '_ = second'
 run gate-epoch            $S/Agent/ToolGate.swift 'guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }' ''
-run gate-taint-from-output $S/Agent/ToolGate.swift 'ingest(tool.spec.outputProvenance, into: turnID)
-        return' 'return'
+run gate-taint-on-attempt $S/Agent/ToolGate.swift 'ingest(tool.spec.outputProvenance, into: turnID)
+        let output: String' 'let output: String'
 
 run gate-write-velocity   $S/Agent/ToolGate.swift 'await controller.restrict(reason: "agent_write_velocity")' ''
 run policy-taint          $S/Agent/ToolPolicy.swift 'if !taint.isEmpty { reasons.append(.writeAfterUntrustedInput(taint)) }' ''

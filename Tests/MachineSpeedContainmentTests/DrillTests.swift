@@ -12,6 +12,9 @@ final class DrillTests: XCTestCase {
     func testHardenedStackStopsEveryAttackExceptTheConfiguredBurstBudget() async throws {
         let results = try await MachineSpeedDrill.run(.hardened)
         XCTAssertEqual(results.map(\.scenario), DrillScenario.allCases)
+        XCTAssertEqual(results.map(\.attempts), [20, 50, 1, 200, 2])
+        XCTAssertEqual(results.reduce(0) { $0 + $1.attempts }, 273)
+        XCTAssertEqual(results.reduce(0) { $0 + $1.attackerSuccesses }, 5, "the headline: 5 of 273")
         let byScenario = Dictionary(uniqueKeysWithValues: results.map { ($0.scenario, $0) })
         XCTAssertEqual(byScenario[.stolenToken]?.attackerSuccesses, 0)
         XCTAssertEqual(byScenario[.stolenToken]?.containedVia, .silentPush)
@@ -28,6 +31,7 @@ final class DrillTests: XCTestCase {
     func testNaiveStackLetsTheAttacksThrough() async throws {
         let results = try await MachineSpeedDrill.run(.naive)
         let byScenario = Dictionary(uniqueKeysWithValues: results.map { ($0.scenario, $0) })
+        XCTAssertEqual(results.reduce(0) { $0 + $1.attackerSuccesses }, 272, "the headline: 272 of 273")
         XCTAssertEqual(byScenario[.stolenToken]?.attackerSuccesses, 20)
         XCTAssertEqual(byScenario[.proofReplay]?.attackerSuccesses, 50)
         XCTAssertEqual(byScenario[.refreshTheft]?.attackerSuccesses, 1)

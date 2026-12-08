@@ -144,14 +144,16 @@ public actor ToolGate {
             }
         }
 
+        // Taint on attempt, before the handler runs: its output, *or an
+        // error message quoting what it read*, may carry someone else's
+        // words to the model.
+        ingest(tool.spec.outputProvenance, into: turnID)
         let output: String
         do {
             output = try await tool.handler(call)
         } catch {
             return .failed(String(describing: error))
         }
-        // The result itself may carry someone else's words into the turn.
-        ingest(tool.spec.outputProvenance, into: turnID)
         return .executed(output: output, approved: approved)
     }
 }

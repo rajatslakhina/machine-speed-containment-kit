@@ -77,8 +77,6 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verify(try proof(token: nil), &verifier, token: "tok"), .rejected(.tokenHashMismatch))
     }
 
-    /// One key flooding its own valid proofs fills its own quota, not the
-    /// cache everyone shares.
     /// Each key has its own cache: one key exhausting its quota leaves
     /// every other key untouched.
     func testOneKeyExhaustsOnlyItsOwnQuota() throws {
@@ -229,8 +227,10 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verifier.replayCacheCount, 0)
     }
 
-    func testSoftwareKeyIsNotHardwareBacked() {
+    func testSoftwareKeyIsNotHardwareBackedAndSignsVerifiableProofs() throws {
         XCTAssertFalse(key.isHardwareBacked)
+        var verifier = DPoPVerifier()
+        XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
     }
 
     /// Where the machine can make a Secure Enclave key, proofs it signs
@@ -243,13 +243,19 @@ final class DPoPTests: XCTestCase {
         let restored = try SecureEnclaveProofKey(dataRepresentation: original.dataRepresentation)
         XCTAssertEqual(restored.publicJWK, original.publicJWK)
         XCTAssertThrowsError(try SecureEnclaveProofKey(dataRepresentation: Data([1, 2, 3])))
+    }
+
+    func testPublicJWKFromACryptoKitKeyMatchesTheKeyBytes() throws {
         let cryptoKitKey = P256.Signing.PrivateKey().publicKey
         let jwk = try XCTUnwrap(PublicJWK(p256: cryptoKitKey))
         let x963 = cryptoKitKey.x963Representation
         XCTAssertEqual(x963.count, 65)
         guard x963.count == 65 else { return }
+        XCTAssertEqual(jwk.kty, "EC")
+        XCTAssertEqual(jwk.crv, "P-256")
         XCTAssertEqual(jwk.x, Base64URL.encode(x963.subdata(in: 1..<33)))
         XCTAssertEqual(jwk.y, Base64URL.encode(x963.subdata(in: 33..<65)))
+        XCTAssertEqual(jwk.cryptoKitKey()?.rawRepresentation, cryptoKitKey.rawRepresentation)
     }
 
     /// The factory is exercised on every machine: with fallback allowed it

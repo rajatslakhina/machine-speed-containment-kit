@@ -138,5 +138,43 @@ actor ReorderingStore: CredentialStore {
         await vault.install(grant)
     }
 
+    private var beforeRevoke: (@Sendable () async -> Void)?
+
+    func onNextRevoke(_ action: @escaping @Sendable () async -> Void) { beforeRevoke = action }
+
     func revoke(reason: String) async { await vault.revoke(reason: reason) }
+
+    func revoke(sessionID: String, reason: String) async {
+        if let action = beforeRevoke {
+            beforeRevoke = nil
+            await action()
+        }
+        await vault.revoke(sessionID: sessionID, reason: reason)
+    }
+}
+
+/// Forwards to an in-process edge, running an action once before the
+/// first request is forwarded (to land a refresh while it is "in flight").
+actor HookTransport: EdgeTransport {
+    let edge: EdgeGuard
+    private var beforeFirstSend: (@Sendable () async -> Void)?
+    private(set) var sent = 0
+
+    init(edge: EdgeGuard) { self.edge = edge }
+
+    func onFirstSend(_ action: @escaping @Sendable () async -> Void) { beforeFirstSend = action }
+
+    func send(_ endpoint: EdgeEndpoint, authorization: AuthorizedRequest) async -> EdgeResponse {
+        sent += 1
+        if let action = beforeFirstSend {
+            beforeFirstSend = nil
+            await action()
+        }
+        return await edge.handle(endpoint: endpoint, accessToken: authorization.accessToken, proof: authorization.proof)
+    }
+}
+
+actor OutcomeBox {
+    private(set) var value: Bool?
+    func set(_ newValue: Bool) { value = newValue }
 }

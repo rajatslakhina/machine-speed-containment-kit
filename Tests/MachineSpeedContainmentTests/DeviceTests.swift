@@ -196,6 +196,95 @@ final class ContainmentControllerTests: XCTestCase {
         XCTAssertEqual(state, .normal)
     }
 
+    /// Release path under non-FIFO scheduling: the release's wipe (for the
+    /// old session) runs *after* a sign-in that happened during it. The
+    /// wipe is session-scoped, so the new grant survives.
+    func testLateReleaseWipeDoesNotDestroyALaterSignIn() async throws {
+        let clock = ManualClock()
+        let edge = EdgeGuard(clock: clock)
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: InProcessTokenRefresher(edge: edge),
+                                    clock: clock, tokenURL: MachineSpeedDrill.tokenURL)
+        let first = try await edge.issueSession(principal: "p", scopes: [], proof: try await vault.signInProof())
+        let second = try await edge.issueSession(principal: "p", scopes: [], proof: try await vault.signInProof())
+        await edge.revoke(sessionID: first.sessionID, reason: "manual")
+        let releaseValue = await edge.release(sessionID: first.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        let store = ReorderingStore(vault: vault)
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: store, verifier: verifier, clock: clock)
+        let firstIn = await controller.signIn(first)
+        XCTAssertTrue(firstIn)
+        // The contain push was lost; only the release arrives. While its
+        // wipe is pending, the user signs in again with the new session.
+        let secondIn = OutcomeBox()
+        await store.onNextRevoke { await secondIn.set(await controller.signIn(second)) }
+        let outcome = await controller.apply(release)
+        let secondResult = await secondIn.value
+        XCTAssertEqual(secondResult, true, "outcome \(outcome)")
+        let state = await controller.state
+        XCTAssertEqual(state, .normal)
+        let phase = await vault.phase
+        XCTAssertEqual(phase, .active(sessionID: second.sessionID, expiresAtMillis: second.accessExpiresAtMillis))
+    }
+
+    /// Through the protocol, the vault's *scoped* wipe is what runs (not
+    /// the extension's unscoped default): a wipe for another session is
+    /// ignored.
+    func testScopedWipeThroughTheProtocolIgnoresOtherSessions() async throws {
+        let vault = CredentialVault(key: try SoftwareProofKey(),
+                                    refresher: GatedRefresher(result: .failure(.unknownRefreshToken)),
+                                    clock: ManualClock(), tokenURL: MachineSpeedDrill.tokenURL)
+        await vault.install(makeGrant(sessionID: "s-current", expiresAt: .max))
+        let store: any CredentialStore = vault
+        await store.revoke(sessionID: "s-old", reason: "late")
+        let kept = await vault.phase
+        XCTAssertEqual(kept, .active(sessionID: "s-current", expiresAtMillis: .max))
+        await store.revoke(sessionID: "s-current", reason: "now")
+        let wiped = await vault.phase
+        XCTAssertEqual(wiped, .revoked(reason: "now"))
+    }
+
+    func testOverlappingSignInsAreRefused() async throws {
+        let clock = ManualClock()
+        let key = P256.Signing.PrivateKey().publicKey.rawRepresentation
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: key))
+        let spy = SpyStore()
+        let controller = ContainmentController(vault: spy, verifier: verifier, clock: clock)
+        let overlapping = OutcomeBox()
+        await spy.onNextInstall {
+            await overlapping.set(await controller.signIn(makeGrant(sessionID: "s-3", expiresAt: .max)))
+        }
+        let first = await controller.signIn(makeGrant(sessionID: "s-2", expiresAt: .max))
+        XCTAssertTrue(first)
+        let second = await overlapping.value
+        XCTAssertEqual(second, false)
+        let bound = await controller.boundSessionID
+        XCTAssertEqual(bound, "s-2")
+        let installs = await spy.installs.map(\.sessionID)
+        XCTAssertEqual(installs, ["s-2"])
+    }
+
+    /// A request in flight while a refresh replaced its token gets
+    /// `.unknownToken`. That is not a forgotten session: the client keeps
+    /// the new grant and retries once with it.
+    func testRequestInFlightAcrossARefreshRetriesInsteadOfSigningOut() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let transport = HookTransport(edge: world.edge)
+        let vault = world.vault
+        let clock = world.clock
+        await transport.onFirstSend {
+            clock.advance(byMillis: 290_000)  // into the refresh leeway
+            _ = try? await vault.authorize(method: "GET", url: profileURL)  // rotates; old access token dropped
+        }
+        let client = ProtectedClient(vault: world.vault, controller: world.controller, transport: transport)
+        let result = await client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .ok)
+        let sent = await transport.sent
+        XCTAssertEqual(sent, 2, "the first send was refused, the retry went through")
+        let phase = await world.vault.phase
+        guard case .active = phase else { return XCTFail("the new grant must survive: \(phase)") }
+    }
+
     /// A release lands while the contain path awaits the wipe: the newer
     /// order wins and the contain call reports the final state.
     func testReleaseDuringTheContainWipeWins() async throws {

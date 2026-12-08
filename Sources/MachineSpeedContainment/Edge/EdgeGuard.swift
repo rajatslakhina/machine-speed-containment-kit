@@ -105,7 +105,10 @@ public actor EdgeGuard {
                 signInPolicy: signInPolicy.clamped, verifier: verifier.clamped)
             let std = result.standardPolicy
             let high = result.highImpactPolicy
-            let windowSeconds = Saturating.add(Saturating.divide(result.verifier.maxAgeMillis, 1_000), 1)
+            // An entry lives until iat + maxAge, and iat may be up to
+            // maxSkew in the future, so the window is maxAge + maxSkew.
+            let windowMillis = Saturating.add(result.verifier.maxAgeMillis, result.verifier.maxSkewMillis)
+            let windowSeconds = Saturating.add(Saturating.divide(windowMillis, 1_000), 1)
             let perWindow = Saturating.multiply(Saturating.add(std.refillPerSecond, high.refillPerSecond), windowSeconds)
             let needed = Saturating.add(perWindow, Saturating.add(std.capacity, high.capacity))
             result.verifier.maxEntriesPerKey = max(result.verifier.maxEntriesPerKey, Int(clamping: needed))
@@ -261,6 +264,11 @@ public actor EdgeGuard {
             throw .unknownRefreshToken
         }
         if session.revocation != nil, let order = servedOrder(sessionID: id) { throw .revoked(order) }
+        // The refresh window applies to retries too: a long-expired grant
+        // is never handed back.
+        guard now < Saturating.add(session.accessExpiresAt, configuration.refreshWindowMillis) else {
+            throw .unknownRefreshToken
+        }
 
         guard refreshToken == session.refreshToken else {
             // A retry of the last rotation whose result was never used (a
@@ -283,9 +291,6 @@ public actor EdgeGuard {
             // an honest retry means the credential leaked, whichever key signs.
             if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }
             throw .revocationFailed
-        }
-        guard now < Saturating.add(session.accessExpiresAt, configuration.refreshWindowMillis) else {
-            throw .unknownRefreshToken
         }
 
         let verdict = verifier.verify(proof, method: "POST", url: configuration.tokenURL,

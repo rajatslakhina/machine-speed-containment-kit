@@ -23,9 +23,16 @@ final class ProvenancePolicyTests: XCTestCase {
         XCTAssertEqual(policy.decide(write, taint: [], state: restricted), .deny(.restricted))
         XCTAssertEqual(policy.decide(pay, taint: [], state: restricted), .deny(.restricted))
 
+        XCTAssertEqual(policy.decide(read, taint: tainted, state: restricted), .allow)
+        XCTAssertEqual(policy.decide(write, taint: tainted, state: restricted), .deny(.restricted))
+        XCTAssertEqual(policy.decide(pay, taint: tainted, state: restricted), .deny(.restricted))
+
         for spec in [read, write, pay] {
-            XCTAssertEqual(policy.decide(spec, taint: [], state: .contained(reason: "x", sinceMillis: 0)), .deny(.contained))
-            XCTAssertEqual(policy.decide(spec, taint: [], state: .awaitingSignIn), .deny(.notSignedIn))
+            for taint in [Set<UntrustedSource>(), tainted] {
+                XCTAssertEqual(policy.decide(spec, taint: taint, state: .contained(reason: "x", sinceMillis: 0)),
+                               .deny(.contained))
+                XCTAssertEqual(policy.decide(spec, taint: taint, state: .awaitingSignIn), .deny(.notSignedIn))
+            }
         }
     }
 }
@@ -83,6 +90,23 @@ final class ToolGateTests: XCTestCase {
         let cleanOutcome = await gate.run(call("add_note"), in: clean)
         XCTAssertEqual(dirtyOutcome, .denied(.approvalDenied))
         XCTAssertEqual(cleanOutcome, .executed(output: "noted", approved: false))
+    }
+
+    /// A read of untrusted content that throws still taints the turn: its
+    /// error message may quote what it read.
+    func testFailedUntrustedReadStillTaintsTheTurn() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let gate = await makeGate(world, approver: ScriptedApprover(answer: false))
+        await gate.register(ToolSpec(name: "read_web", effect: .read, outputProvenance: .untrusted(.web))) { _ in
+            throw CancellationError()
+        }
+        let turn = await gate.beginTurn()
+        let read = await gate.run(call("read_web"), in: turn)
+        guard case .failed = read else { return XCTFail("\(read)") }
+        let taint = await gate.taint(of: turn)
+        XCTAssertEqual(taint, [.web])
+        let write = await gate.run(call("add_note"), in: turn)
+        XCTAssertEqual(write, .denied(.approvalDenied), "the write after it must ask")
     }
 
     func testTrustedReadDoesNotTaint() async throws {

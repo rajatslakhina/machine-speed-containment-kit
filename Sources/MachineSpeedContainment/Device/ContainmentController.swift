@@ -54,7 +54,9 @@ public enum OrderOutcome: Sendable, Equatable {
 /// state changes *before* it awaits the wipe. Anything that checks state
 /// during that suspension (the tool gate, a feature screen) already sees
 /// the new state, so there is no window in which this controller is wiping
-/// credentials while tools still run.
+/// credentials while tools still run. Every wipe is scoped to the order's
+/// session, so a wipe the vault actor runs late can never destroy a grant
+/// installed by a later sign-in.
 ///
 /// **Monotonic.** Only a verified release order leaves `.contained`, and
 /// only a new sign-in leaves `.awaitingSignIn`.
@@ -68,6 +70,7 @@ public actor ContainmentController {
     /// session still verifies after the vault has been wiped.
     public private(set) var boundSessionID: String?
     private var lastAppliedSequence: Int64 = 0
+    private var signInInProgress = false
     /// Bumped on every state transition. Wrap-around after 2^64
     /// transitions is unreachable and harmless (only equality is compared).
     private var epoch: UInt64 = 0
@@ -87,12 +90,18 @@ public actor ContainmentController {
     public var snapshot: ContainmentSnapshot { ContainmentSnapshot(state: state, epoch: epoch) }
 
     /// The one way to sign in. Refused (returns false, installs nothing)
-    /// while contained: the way out of containment is human review, not
+    /// while another sign-in is in progress, or while contained: the way out of containment is human review, not
     /// another login. Otherwise installs the grant into the vault, binds
     /// the new session and moves to `.normal`, which also lifts a local
     /// `.restricted`.
     @discardableResult
     public func signIn(_ grant: TokenGrant) async -> Bool {
+        // One sign-in at a time: two overlapping ones could install in
+        // either order and leave the controller bound to one session while
+        // the vault holds the other.
+        guard !signInInProgress else { return false }
+        signInInProgress = true
+        defer { signInInProgress = false }
         if case .contained = state { return false }
         boundSessionID = grant.sessionID
         lastAppliedSequence = 0
@@ -103,7 +112,7 @@ public actor ContainmentController {
         // not promise FIFO order, so it may have run *before* this install.
         // Wipe again so the device never ends up contained with live tokens.
         if case let .contained(reason, _) = state {
-            await vault.revoke(reason: reason)
+            await vault.revoke(sessionID: grant.sessionID, reason: reason)
             return false
         }
         return true
@@ -120,7 +129,7 @@ public actor ContainmentController {
         case .contain:
             if case .contained = state { return .applied(state) }
             transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))
-            await vault.revoke(reason: signed.order.reason)
+            await vault.revoke(sessionID: signed.order.sessionID, reason: signed.order.reason)
             // Reentrancy: a release could in principle land during the await
             // above; whatever it set is newer and stays.
             return .applied(state)
@@ -133,7 +142,7 @@ public actor ContainmentController {
                 // offline), but a verified release proves the session was
                 // revoked. Its tokens are dead: wipe and ask for sign-in.
                 transition(to: .awaitingSignIn)
-                await vault.revoke(reason: signed.order.reason)
+                await vault.revoke(sessionID: signed.order.sessionID, reason: signed.order.reason)
             case .awaitingSignIn:
                 break
             }

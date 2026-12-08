@@ -36,6 +36,17 @@ private struct GrantSuperseded: Error {}
 public protocol CredentialStore: Sendable {
     func install(_ grant: TokenGrant) async
     func revoke(reason: String) async
+    /// Wipes only if the store holds `sessionID`'s grant, or holds nothing.
+    /// Containment wipes are scoped this way, so a wipe that the actor
+    /// happens to run late can never destroy a newer session's grant.
+    func revoke(sessionID: String, reason: String) async
+}
+
+extension CredentialStore {
+    /// Default for stores that cannot tell sessions apart: wipe.
+    public func revoke(sessionID: String, reason: String) async {
+        await revoke(reason: reason)
+    }
 }
 
 public enum VaultPhase: Sendable, Equatable {
@@ -156,6 +167,25 @@ public actor CredentialVault: CredentialStore {
         refreshTask?.cancel()
         refreshTask = nil
         grant = nil
+    }
+
+    /// `forget()`, but only if the vault still holds `accessToken`. A
+    /// request that was in flight across a refresh or a new sign-in must
+    /// not drop the newer grant. Returns whether it dropped anything.
+    @discardableResult
+    public func forget(ifAccessToken accessToken: String) -> Bool {
+        guard grant?.accessToken == accessToken else { return false }
+        forget()
+        return true
+    }
+
+    /// Session-scoped wipe (see `CredentialStore`). A wipe for another
+    /// session, arriving after a newer sign-in, is ignored. Declared
+    /// `async` so that it, and not the protocol extension's unscoped
+    /// default, is what callers and the protocol witness resolve to.
+    public func revoke(sessionID: String, reason: String) async {
+        if let current = grant, current.sessionID != sessionID { return }
+        revoke(reason: reason)
     }
 
     /// Wipes every credential. Idempotent; the first reason wins.

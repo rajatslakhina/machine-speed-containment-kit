@@ -34,6 +34,12 @@ public actor ProtectedClient {
     }
 
     public func call(_ endpoint: EdgeEndpoint) async -> ProtectedCallResult {
+        await call(endpoint, retryOnce: true)
+    }
+
+    /// `retryOnce`: a request whose token was replaced while it was in
+    /// flight is sent once more with the current token.
+    private func call(_ endpoint: EdgeEndpoint, retryOnce: Bool) async -> ProtectedCallResult {
         if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }
         let authorization: AuthorizedRequest
         do {
@@ -56,9 +62,11 @@ public actor ProtectedClient {
             _ = await controller.apply(order)
         }
         if case .unauthorized(.unknownToken) = response {
-            // The server has forgotten this session: drop the grant too.
-            await vault.forget()
-            return .needsSignIn
+            // Either the server has forgotten this session, or this request
+            // was in flight while a refresh or a new sign-in replaced its
+            // token. Only in the first case is the grant dropped.
+            if await vault.forget(ifAccessToken: authorization.accessToken) { return .needsSignIn }
+            return retryOnce ? await call(endpoint, retryOnce: false) : .refused(response)
         }
         return response.isOK ? .ok : .refused(response)
     }
