@@ -1,0 +1,141 @@
+import Foundation
+
+/// The one app-wide answer to "how much should this device be trusted right
+/// now?". Every feature module observes it and degrades instead of crashing:
+/// a payments screen shows "paused for review" rather than a spinner that
+/// ends in a 401.
+public enum ContainmentState: Sendable, Equatable {
+    /// Full function.
+    case normal
+    /// The device itself saw something suspicious (an agent writing at
+    /// machine speed). Agent writes stop; reads and the rest of the app go on.
+    case restricted(reason: String)
+    /// The server revoked the session. Credentials are wiped, every agent
+    /// tool is quarantined, and network features are off until review.
+    case contained(reason: String, sinceMillis: Int64)
+    /// A human cleared the review. The old session stays dead: the user
+    /// must sign in again, which issues a new session with new tokens.
+    case awaitingSignIn
+
+    public var allowsAgentReads: Bool {
+        switch self {
+        case .normal, .restricted: true
+        case .contained, .awaitingSignIn: false
+        }
+    }
+
+    public var allowsAgentWrites: Bool { self == .normal }
+
+    public var allowsAuthenticatedRequests: Bool {
+        switch self {
+        case .normal, .restricted: true
+        case .contained, .awaitingSignIn: false
+        }
+    }
+}
+
+public enum OrderOutcome: Sendable, Equatable {
+    case applied(ContainmentState)
+    case rejected(OrderRejection)
+}
+
+/// Applies containment orders and owns `ContainmentState`.
+///
+/// **Ordering guarantee.** On a contain order the state flips to
+/// `.contained` *before* the controller awaits the vault wipe. Anything that
+/// checks state during that suspension (the tool gate, a feature screen)
+/// already sees containment, so there is no window in which credentials
+/// are being wiped but tools still run.
+///
+/// **Monotonic.** Only a verified release order leaves `.contained`, and
+/// only a new sign-in leaves `.awaitingSignIn`.
+public actor ContainmentController {
+    private let vault: CredentialVault
+    private let verifier: OrderVerifier
+    private let clock: any ContainmentClock
+
+    public private(set) var state: ContainmentState = .normal
+    /// Kept separately from the vault so a release order for the old
+    /// session still verifies after the vault has been wiped.
+    public private(set) var boundSessionID: String?
+    private var lastAppliedSequence: Int64 = 0
+    private var observers: [UUID: AsyncStream<ContainmentState>.Continuation] = [:]
+
+    public init(vault: CredentialVault, verifier: OrderVerifier, clock: any ContainmentClock) {
+        self.vault = vault
+        self.verifier = verifier
+        self.clock = clock
+    }
+
+    /// Call after a successful sign-in. Refused while contained: the way
+    /// out of containment is human review, not another login.
+    @discardableResult
+    public func bind(sessionID: String) -> Bool {
+        if case .contained = state { return false }
+        boundSessionID = sessionID
+        lastAppliedSequence = 0
+        transition(to: .normal)
+        return true
+    }
+
+    /// Applies a signed order from a silent push or a refused response.
+    public func apply(_ signed: SignedContainmentOrder) async -> OrderOutcome {
+        if let rejection = verifier.check(signed, expectedSessionID: boundSessionID,
+                                          lastAppliedSequence: lastAppliedSequence, nowMillis: clock.nowMillis()) {
+            return .rejected(rejection)
+        }
+        lastAppliedSequence = signed.order.sequence
+        switch signed.order.action {
+        case .contain:
+            if case .contained = state { return .applied(state) }
+            transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))
+            await vault.revoke(reason: signed.order.reason)
+            // Reentrancy: a release could in principle land during the await
+            // above; whatever it set is newer and stays.
+            return .applied(state)
+        case .release:
+            if case .contained = state { transition(to: .awaitingSignIn) }
+            return .applied(state)
+        }
+    }
+
+    /// Local, device-detected suspicion. Only narrows: no effect unless normal.
+    public func restrict(reason: String) {
+        guard state == .normal else { return }
+        transition(to: .restricted(reason: reason))
+    }
+
+    /// The user reviewed the local suspicion and resumes. No effect on
+    /// server containment.
+    public func liftRestriction() {
+        guard case .restricted = state else { return }
+        transition(to: .normal)
+    }
+
+    /// A stream that yields the current state at once and then every change.
+    /// Buffers only the newest value: observers want where things are, not
+    /// a backlog.
+    public func states() -> AsyncStream<ContainmentState> {
+        let (stream, continuation) = AsyncStream.makeStream(of: ContainmentState.self,
+                                                             bufferingPolicy: .bufferingNewest(1))
+        let id = UUID()
+        observers[id] = continuation
+        continuation.yield(state)
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeObserver(id) }
+        }
+        return stream
+    }
+
+    public var observerCount: Int { observers.count }
+
+    private func removeObserver(_ id: UUID) {
+        observers[id] = nil
+    }
+
+    private func transition(to newState: ContainmentState) {
+        guard newState != state else { return }
+        state = newState
+        for continuation in observers.values { continuation.yield(newState) }
+    }
+}

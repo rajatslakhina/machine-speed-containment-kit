@@ -1,0 +1,170 @@
+import Foundation
+
+/// The device's way to reach the token endpoint. The app supplies a
+/// network implementation; the drill and tests wire it straight to `EdgeGuard`.
+public protocol TokenRefreshing: Sendable {
+    func refresh(refreshToken: String, proof: String) async throws -> TokenGrant
+}
+
+/// Everything a request needs to be accepted: the bound token and a fresh
+/// proof for this exact method and URL.
+public struct AuthorizedRequest: Sendable, Equatable {
+    public let accessToken: String
+    public let proof: String
+    public let sessionID: String
+}
+
+public enum VaultError: Error, Equatable, Sendable {
+    case signedOut
+    /// Credentials were wiped by containment. Only a fresh sign-in recovers.
+    /// `order` is set when the server refused a refresh with a signed
+    /// order, so the caller can hand it to `ContainmentController`.
+    case revoked(reason: String, order: SignedContainmentOrder?)
+    case refreshFailed
+    case proofFailed
+}
+
+public enum VaultPhase: Sendable, Equatable {
+    case signedOut
+    case active(sessionID: String, expiresAtMillis: Int64)
+    case revoked(reason: String)
+}
+
+/// Owns the session's credentials: the device-bound proof key, the access
+/// token, the refresh token, single-flight refresh, and revocation.
+///
+/// **Reentrancy guarantee.** `authorize` suspends while a refresh is in
+/// flight. Containment can run during that suspension. Every phase change
+/// bumps `generation`, and a refresh result is applied only if the
+/// generation it started under is still current, so a refresh that
+/// completes after `revoke` can never resurrect wiped credentials.
+///
+/// Tokens are held in memory only and never written to disk: they are
+/// short-lived and bound to a key, so persisting them buys little and adds
+/// a place to steal them from.
+public actor CredentialVault {
+    public let key: any ProofKey
+    private let refresher: any TokenRefreshing
+    private let clock: any ContainmentClock
+    private let tokenURL: String
+    private let refreshLeewayMillis: Int64
+
+    private var grant: TokenGrant?
+    private var revokedReason: String?
+    private var generation: UInt64 = 0
+    private var refreshTask: Task<TokenGrant, any Error>?
+    private var refreshTaskGeneration: UInt64 = 0
+
+    public init(key: any ProofKey, refresher: any TokenRefreshing, clock: any ContainmentClock,
+                tokenURL: String, refreshLeewayMillis: Int64 = 30_000) {
+        self.key = key
+        self.refresher = refresher
+        self.clock = clock
+        self.tokenURL = tokenURL
+        self.refreshLeewayMillis = max(0, refreshLeewayMillis)
+    }
+
+    public var phase: VaultPhase {
+        if let revokedReason { return .revoked(reason: revokedReason) }
+        guard let grant else { return .signedOut }
+        return .active(sessionID: grant.sessionID, expiresAtMillis: grant.accessExpiresAtMillis)
+    }
+
+    /// The current session, if any. Containment keeps its own copy, so it
+    /// can still verify a release order after the vault is wiped.
+    public var sessionID: String? { grant?.sessionID }
+
+    /// A proof for the token endpoint, used at sign-in.
+    public func signInProof() throws -> String {
+        do {
+            return try DPoPProofBuilder.make(key: key, method: "POST", url: tokenURL, accessToken: nil, clock: clock)
+        } catch {
+            throw VaultError.proofFailed
+        }
+    }
+
+    /// Installs a fresh grant after sign-in. Clears any earlier revocation:
+    /// a new sign-in is the documented way out of containment.
+    public func install(_ newGrant: TokenGrant) {
+        generation &+= 1  // wrap-around is harmless: only equality is compared
+        refreshTask?.cancel()
+        refreshTask = nil
+        revokedReason = nil
+        grant = newGrant
+    }
+
+    /// Returns a token and a proof for `method` and `url`, refreshing first
+    /// when the token is within the leeway of expiry. Concurrent callers
+    /// share one refresh.
+    public func authorize(method: String, url: String) async throws -> AuthorizedRequest {
+        let current = try await validGrant()
+        do {
+            let proof = try DPoPProofBuilder.make(key: key, method: method, url: url,
+                                                  accessToken: current.accessToken, clock: clock)
+            return AuthorizedRequest(accessToken: current.accessToken, proof: proof, sessionID: current.sessionID)
+        } catch {
+            throw VaultError.proofFailed
+        }
+    }
+
+    /// Wipes every credential. Idempotent; the first reason wins.
+    public func revoke(reason: String) {
+        generation &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        grant = nil
+        if revokedReason == nil { revokedReason = reason }
+    }
+
+    // MARK: - Private
+
+    private func validGrant() async throws -> TokenGrant {
+        if let revokedReason { throw VaultError.revoked(reason: revokedReason, order: nil) }
+        guard let current = grant else { throw VaultError.signedOut }
+        let refreshAt = Saturating.subtract(current.accessExpiresAtMillis, refreshLeewayMillis)
+        guard clock.nowMillis() >= refreshAt else { return current }
+
+        let startedUnder = generation
+        let task: Task<TokenGrant, any Error>
+        if let inFlight = refreshTask, refreshTaskGeneration == startedUnder {
+            task = inFlight
+        } else {
+            let proof: String
+            do {
+                proof = try DPoPProofBuilder.make(key: key, method: "POST", url: tokenURL, accessToken: nil, clock: clock)
+            } catch {
+                throw VaultError.proofFailed
+            }
+            let refresher = self.refresher
+            let refreshToken = current.refreshToken
+            task = Task { try await refresher.refresh(refreshToken: refreshToken, proof: proof) }
+            refreshTask = task
+            refreshTaskGeneration = startedUnder
+        }
+
+        let result: Result<TokenGrant, any Error>
+        do {
+            result = .success(try await task.value)
+        } catch {
+            result = .failure(error)
+        }
+
+        // Suspension point above: re-check everything.
+        guard generation == startedUnder else {
+            if let revokedReason { throw VaultError.revoked(reason: revokedReason, order: nil) }
+            throw VaultError.signedOut
+        }
+        if refreshTaskGeneration == startedUnder { refreshTask = nil }
+        switch result {
+        case let .success(newGrant):
+            grant = newGrant
+            return newGrant
+        case let .failure(error):
+            if case let EdgeError.revoked(order) = error {
+                revoke(reason: order.order.reason)
+                throw VaultError.revoked(reason: order.order.reason, order: order)
+            }
+            throw VaultError.refreshFailed
+        }
+    }
+}

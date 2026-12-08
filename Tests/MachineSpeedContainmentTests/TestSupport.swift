@@ -1,0 +1,76 @@
+import CryptoKit
+import Foundation
+@testable import MachineSpeedContainment
+
+/// Builds a compact JWS from arbitrary header and claims JSON, so tests can
+/// craft proofs the builder would never produce (alg "none", a private key
+/// in the header, hostile iat values).
+func craftProof(header: [String: Any], claims: [String: Any], key: SoftwareProofKey) throws -> String {
+    let headerData = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+    let claimsData = try JSONSerialization.data(withJSONObject: claims, options: [.sortedKeys])
+    let input = "\(Base64URL.encode(headerData)).\(Base64URL.encode(claimsData))"
+    let signature = try key.sign(Data(input.utf8))
+    return "\(input).\(Base64URL.encode(signature))"
+}
+
+func jwkDictionary(_ jwk: PublicJWK) -> [String: Any] {
+    ["kty": jwk.kty, "crv": jwk.crv, "x": jwk.x, "y": jwk.y]
+}
+
+let profileURL = MachineSpeedDrill.profile.url
+let transferURL = MachineSpeedDrill.transfer.url
+
+/// Counts refreshes and can hold them open until released, so tests can
+/// interleave containment with an in-flight refresh deterministically.
+actor GatedRefresher: TokenRefreshing {
+    private(set) var calls = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private let result: Result<TokenGrant, EdgeError>
+
+    init(result: Result<TokenGrant, EdgeError>) {
+        self.result = result
+    }
+
+    func refresh(refreshToken: String, proof: String) async throws -> TokenGrant {
+        calls += 1
+        if !released {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        return try result.get()
+    }
+
+    func release() {
+        released = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+
+    func waitForCalls(_ count: Int) async {
+        while calls < count { await Task.yield() }
+    }
+}
+
+/// An approver that runs an action (e.g. containing the device) while the
+/// "sheet" is open, then answers.
+actor ScriptedApprover: ApprovalProviding {
+    private(set) var requests: [ApprovalRequest] = []
+    private let answer: Bool
+    private let duringDecision: @Sendable () async -> Void
+
+    init(answer: Bool, duringDecision: @escaping @Sendable () async -> Void = {}) {
+        self.answer = answer
+        self.duringDecision = duringDecision
+    }
+
+    func decide(_ request: ApprovalRequest) async -> Bool {
+        requests.append(request)
+        await duringDecision()
+        return answer
+    }
+}
+
+func makeGrant(sessionID: String = "s-test", expiresAt: Int64, access: String = "A", refresh: String = "R") -> TokenGrant {
+    TokenGrant(sessionID: sessionID, accessToken: access, refreshToken: refresh,
+               accessExpiresAtMillis: expiresAt, scopes: ["profile:read"])
+}
