@@ -71,6 +71,40 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verify(try proof(token: "other"), &verifier), .rejected(.tokenHashMismatch))
     }
 
+    func testMissingTokenHashIsRejectedWhenATokenIsPresented() throws {
+        var verifier = DPoPVerifier()
+        XCTAssertEqual(verify(try proof(token: nil), &verifier, token: "tok"), .rejected(.tokenHashMismatch))
+    }
+
+    /// One key flooding its own valid proofs fills its own quota, not the
+    /// cache everyone shares.
+    func testOneKeyCannotFillTheSharedReplayCache() throws {
+        var verifier = DPoPVerifier(configuration: .init(replayCacheCapacity: 100, maxEntriesPerKey: 10))
+        for _ in 0..<10 { XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint)) }
+        XCTAssertEqual(verify(try proof(), &verifier), .rejected(.replayCacheFull))
+        let other = try SoftwareProofKey()
+        XCTAssertEqual(verify(try proof(signer: other), &verifier, bound: other.publicJWK.thumbprint),
+                       .valid(thumbprint: other.publicJWK.thumbprint))
+        clock.advance(byMillis: 62_000)
+        XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint),
+                       "the quota frees up once the key's entries expire")
+    }
+
+    func testOutOfRangeConfigurationSetAfterInitIsClamped() throws {
+        var configuration = DPoPVerifier.Configuration()
+        configuration.replayCacheCapacity = -1
+        configuration.maxEntriesPerKey = 0
+        configuration.maxProofBytes = Int.min
+        configuration.maxAgeMillis = Int64.max
+        configuration.maxSkewMillis = Int64.max
+        var verifier = DPoPVerifier(configuration: configuration)
+        XCTAssertEqual(verifier.configuration.replayCacheCapacity, 1)
+        XCTAssertEqual(verifier.configuration.maxEntriesPerKey, 1)
+        XCTAssertEqual(verifier.configuration.maxProofBytes, 1_024)
+        XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
+        XCTAssertEqual(verify(try proof(), &verifier), .rejected(.replayCacheFull))
+    }
+
     func testHTUIgnoresQueryFragmentCaseAndDefaultPort() throws {
         var verifier = DPoPVerifier()
         let built = try proof(url: "HTTPS://API.example.com:443/v1/profile?x=1#frag")
@@ -151,16 +185,25 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verifier.replayCacheCount, 0)
     }
 
-    func testSoftwareKeyReportsNotHardwareBacked() throws {
+    func testSoftwareKeyIsNotHardwareBacked() {
         XCTAssertFalse(key.isHardwareBacked)
-        let deviceKey = try ProofKeyFactory.makeDeviceKey(policy: .allowSoftwareFallback)
-        // On a Mac with a Secure Enclave this is hardware-backed; on CI or
-        // the Simulator it falls back. Either way the flag must match the type.
-        XCTAssertEqual(deviceKey.isHardwareBacked, deviceKey is SecureEnclaveProofKey)
-        if !SecureEnclave.isAvailable {
-            XCTAssertThrowsError(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware)) { error in
-                XCTAssertEqual(error as? ProofKeyError, .hardwareUnavailable)
-            }
+    }
+
+    /// Where the machine can make a Secure Enclave key, proofs it signs
+    /// must verify like any other; where it can't, `.requireHardware` must
+    /// throw rather than silently fall back.
+    func testSecureEnclaveKeySignsVerifiableProofsOrRequireHardwareThrows() throws {
+        guard SecureEnclave.isAvailable, let enclaveKey = try? SecureEnclaveProofKey() else {
+            XCTAssertThrowsError(try ProofKeyFactory.makeDeviceKey(policy: .requireHardware))
+            let fallback = try ProofKeyFactory.makeDeviceKey(policy: .allowSoftwareFallback)
+            XCTAssertFalse(fallback.isHardwareBacked)
+            return
         }
+        XCTAssertTrue(enclaveKey.isHardwareBacked)
+        var verifier = DPoPVerifier()
+        let built = try DPoPProofBuilder.make(key: enclaveKey, method: "GET", url: profileURL, accessToken: "tok", clock: clock)
+        XCTAssertEqual(verifier.verify(built, method: "GET", url: profileURL, accessToken: "tok",
+                                       boundThumbprint: enclaveKey.publicJWK.thumbprint, nowMillis: clock.nowMillis()),
+                       .valid(thumbprint: enclaveKey.publicJWK.thumbprint))
     }
 }

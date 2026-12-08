@@ -24,6 +24,14 @@ public enum VaultError: Error, Equatable, Sendable {
     case proofFailed
 }
 
+/// What `ContainmentController` needs from the credential holder: put a
+/// grant in, wipe everything. `CredentialVault` is the production one; the
+/// tests use a spy to observe ordering.
+public protocol CredentialStore: Sendable {
+    func install(_ grant: TokenGrant) async
+    func revoke(reason: String) async
+}
+
 public enum VaultPhase: Sendable, Equatable {
     case signedOut
     case active(sessionID: String, expiresAtMillis: Int64)
@@ -42,7 +50,12 @@ public enum VaultPhase: Sendable, Equatable {
 /// Tokens are held in memory only and never written to disk: they are
 /// short-lived and bound to a key, so persisting them buys little and adds
 /// a place to steal them from.
-public actor CredentialVault {
+///
+/// A refresh the server refuses with a containment order is **not** wiped
+/// here: the order is surfaced as `VaultError.revoked(_, order:)` so that
+/// `ContainmentController` can flip state first and then wipe (which is
+/// what `ProtectedClient` does with it).
+public actor CredentialVault: CredentialStore {
     public let key: any ProofKey
     private let refresher: any TokenRefreshing
     private let clock: any ContainmentClock
@@ -83,8 +96,10 @@ public actor CredentialVault {
         }
     }
 
-    /// Installs a fresh grant after sign-in. Clears any earlier revocation:
-    /// a new sign-in is the documented way out of containment.
+    /// Installs a fresh grant and clears any earlier revocation. Apps
+    /// should call `ContainmentController.signIn(_:)` rather than this
+    /// directly: the controller refuses a sign-in while the device is
+    /// contained, and only then installs.
     public func install(_ newGrant: TokenGrant) {
         generation &+= 1  // wrap-around is harmless: only equality is compared
         refreshTask?.cancel()
@@ -161,7 +176,7 @@ public actor CredentialVault {
             return newGrant
         case let .failure(error):
             if case let EdgeError.revoked(order) = error {
-                revoke(reason: order.order.reason)
+                // Not wiped here; see the type's doc comment.
                 throw VaultError.revoked(reason: order.order.reason, order: order)
             }
             throw VaultError.refreshFailed

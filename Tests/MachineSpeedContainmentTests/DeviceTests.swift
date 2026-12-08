@@ -84,15 +84,81 @@ final class ContainmentControllerTests: XCTestCase {
         let containValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
         let contain = try XCTUnwrap(containValue)
         _ = await world.controller.apply(contain)
-        let refused = await world.controller.bind(sessionID: "s-new")
+        let refused = await world.controller.signIn(makeGrant(sessionID: "s-new", expiresAt: .max))
         XCTAssertFalse(refused)
+        let stillWiped = await world.vault.phase
+        XCTAssertEqual(stillWiped, .revoked(reason: "manual"), "a refused sign-in must not install credentials")
         let releaseValue = await world.edge.release(sessionID: world.grant.sessionID)
         let release = try XCTUnwrap(releaseValue)
         _ = await world.controller.apply(release)
-        let accepted = await world.controller.bind(sessionID: "s-new")
+        let accepted = await world.controller.signIn(makeGrant(sessionID: "s-new", expiresAt: .max))
         XCTAssertTrue(accepted)
         let state = await world.controller.state
         XCTAssertEqual(state, .normal)
+        let phase = await world.vault.phase
+        XCTAssertEqual(phase, .active(sessionID: "s-new", expiresAtMillis: .max))
+    }
+
+    func testSignInLiftsALocalRestriction() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        await world.controller.restrict(reason: "agent_write_velocity")
+        let accepted = await world.controller.signIn(makeGrant(sessionID: "s-new", expiresAt: .max))
+        XCTAssertTrue(accepted)
+        let state = await world.controller.state
+        XCTAssertEqual(state, .normal)
+    }
+
+    /// The contain push was dropped; only the release arrives. The device
+    /// must still end up wiped and asking for sign-in, not "normal" with
+    /// dead tokens.
+    func testReleaseArrivingBeforeContainWipesAndAsksForSignIn() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let containValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        let contain = try XCTUnwrap(containValue)
+        let releaseValue = await world.edge.release(sessionID: world.grant.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        let outcome = await world.controller.apply(release)
+        XCTAssertEqual(outcome, .applied(.awaitingSignIn))
+        let phase = await world.vault.phase
+        XCTAssertEqual(phase, .revoked(reason: "human_review_cleared"))
+        let late = await world.controller.apply(contain)
+        XCTAssertEqual(late, .rejected(.staleSequence))
+    }
+
+    /// The same convergence through the pull path: the edge serves the
+    /// newest order, so a device that missed both pushes still converges.
+    func testPullPathAfterReleaseConvergesToAwaitingSignIn() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        let releaseValue = await world.edge.release(sessionID: world.grant.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        let result = await world.client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .refused(.revoked(release)))
+        let state = await world.controller.state
+        XCTAssertEqual(state, .awaitingSignIn)
+    }
+
+    /// The ordering guarantee: state flips before the wipe is awaited.
+    func testStateFlipsBeforeCredentialsAreWiped() async throws {
+        let edge = EdgeGuard(clock: ManualClock())
+        let key = try SoftwareProofKey()
+        let proof = try DPoPProofBuilder.make(key: key, method: "POST", url: MachineSpeedDrill.tokenURL,
+                                              accessToken: nil, clock: ManualClock())
+        let grant = try await edge.issueSession(principal: "p", scopes: [], proof: proof)
+        let spy = SpyStore()
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: spy, verifier: verifier, clock: ManualClock())
+        await spy.observe(controller)
+        let signedIn = await controller.signIn(grant)
+        XCTAssertTrue(signedIn)
+        let orderValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        _ = await controller.apply(order)
+        let seen = await spy.statesSeenDuringWipe
+        XCTAssertEqual(seen.count, 1)
+        guard seen.count == 1, case .contained = seen[0] else {
+            return XCTFail("during the wipe the state must already be contained: \(seen)")
+        }
     }
 
     func testRestrictOnlyNarrowsAndNeverOverridesContainment() async throws {
@@ -128,20 +194,21 @@ final class ContainmentControllerTests: XCTestCase {
         let task = Task {
             for await _ in await world.controller.states() {}
         }
-        var count = 0
-        for _ in 0..<1_000 {
-            count = await world.controller.observerCount
-            if count == 1 { break }
-            await Task.yield()
-        }
-        XCTAssertEqual(count, 1)
+        let registered = await waitFor { await world.controller.observerCount == 1 }
+        XCTAssertTrue(registered)
         task.cancel()
-        for _ in 0..<1_000 {
-            count = await world.controller.observerCount
-            if count == 0 { break }
-            await Task.yield()
+        let removed = await waitFor { await world.controller.observerCount == 0 }
+        XCTAssertTrue(removed)
+    }
+
+    /// Polls with real sleeps (up to ~5 s) instead of a fixed number of
+    /// yields, so the test does not depend on scheduler timing.
+    private func waitFor(_ condition: @Sendable () async -> Bool) async -> Bool {
+        for _ in 0..<500 {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertEqual(count, 0)
+        return await condition()
     }
 }
 
@@ -223,6 +290,54 @@ final class CredentialVaultTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? VaultError, .signedOut)
         }
+    }
+
+    /// `ProtectedClient` re-checks containment after the vault's refresh
+    /// suspension. The store here does not wipe the vault, so the re-check
+    /// is the only thing that can stop the request.
+    func testProtectedClientRechecksContainmentAfterRefresh() async throws {
+        let clock = ManualClock(startMillis: 1_000_000)
+        let edge = EdgeGuard(clock: clock)
+        let signInKey = try SoftwareProofKey()
+        let proof = try DPoPProofBuilder.make(key: signInKey, method: "POST", url: MachineSpeedDrill.tokenURL,
+                                              accessToken: nil, clock: clock)
+        let edgeGrant = try await edge.issueSession(principal: "p", scopes: [], proof: proof)
+        let refresher = GatedRefresher(result: .success(makeGrant(sessionID: edgeGrant.sessionID, expiresAt: 10_000_000)))
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: refresher, clock: clock,
+                                    tokenURL: MachineSpeedDrill.tokenURL)
+        await vault.install(makeGrant(sessionID: edgeGrant.sessionID, expiresAt: 1_010_000))  // needs refresh
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
+        let controller = ContainmentController(vault: SpyStore(), verifier: verifier, clock: clock)
+        let signedIn = await controller.signIn(edgeGrant)
+        XCTAssertTrue(signedIn)
+        let transport = CountingTransport()
+        let client = ProtectedClient(vault: vault, controller: controller, transport: transport)
+
+        let call = Task { await client.call(MachineSpeedDrill.profile) }
+        await refresher.waitForCalls(1)
+        let orderValue = await edge.revoke(sessionID: edgeGrant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        _ = await controller.apply(order)
+        await refresher.release()
+        let result = await call.value
+        XCTAssertEqual(result, .blockedLocally("contained"))
+        let sent = await transport.sent
+        XCTAssertEqual(sent, 0)
+    }
+
+    /// A refresh refused with an order: the vault surfaces it without
+    /// wiping, the client hands it to the controller, which flips state and
+    /// then wipes.
+    func testRefusedRefreshContainsThroughTheController() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        world.clock.advance(byMillis: 290_000)  // into the refresh leeway
+        let result = await world.client.call(MachineSpeedDrill.profile)
+        XCTAssertEqual(result, .blockedLocally("revoked: manual"))
+        let state = await world.controller.state
+        guard case .contained(reason: "manual", _) = state else { return XCTFail("\(state)") }
+        let phase = await world.vault.phase
+        XCTAssertEqual(phase, .revoked(reason: "manual"))
     }
 
     func testProtectedClientContainsOnTheRefusedResponsePath() async throws {

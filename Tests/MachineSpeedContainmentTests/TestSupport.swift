@@ -74,3 +74,28 @@ func makeGrant(sessionID: String = "s-test", expiresAt: Int64, access: String = 
     TokenGrant(sessionID: sessionID, accessToken: access, refreshToken: refresh,
                accessExpiresAtMillis: expiresAt, scopes: ["profile:read"])
 }
+
+/// A credential store that records what `ContainmentController.state` was
+/// at the moment it was asked to wipe, and never actually holds anything.
+actor SpyStore: CredentialStore {
+    private weak var controller: ContainmentController?
+    private(set) var statesSeenDuringWipe: [ContainmentState] = []
+    private(set) var installs: [TokenGrant] = []
+
+    func observe(_ controller: ContainmentController) { self.controller = controller }
+
+    func install(_ grant: TokenGrant) async { installs.append(grant) }
+
+    func revoke(reason: String) async {
+        if let controller { statesSeenDuringWipe.append(await controller.state) }
+    }
+}
+
+/// Counts how many requests actually reached the wire.
+actor CountingTransport: EdgeTransport {
+    private(set) var sent = 0
+    func send(_ endpoint: EdgeEndpoint, authorization: AuthorizedRequest) async -> EdgeResponse {
+        sent += 1
+        return .ok
+    }
+}

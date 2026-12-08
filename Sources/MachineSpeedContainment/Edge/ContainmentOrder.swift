@@ -23,6 +23,14 @@ public struct ContainmentOrder: Sendable, Equatable, Codable {
 
     static let maxFieldBytes = 128
 
+    public init(action: Action, sessionID: String, sequence: Int64, issuedAtMillis: Int64, reason: String) {
+        self.action = action
+        self.sessionID = sessionID
+        self.sequence = sequence
+        self.issuedAtMillis = issuedAtMillis
+        self.reason = reason
+    }
+
     /// True when every field can go into the canonical form unambiguously.
     var isWellFormed: Bool {
         !sessionID.isEmpty && !reason.isEmpty
@@ -31,16 +39,23 @@ public struct ContainmentOrder: Sendable, Equatable, Codable {
             && sequence > 0
     }
 
-    /// The exact bytes that are signed. Versioned so the format can change.
-    var canonicalBytes: Data {
+    /// The exact bytes that are signed, UTF-8:
+    /// `msc-order-v1|<action>|<sessionID>|<sequence>|<issuedAtMillis>|<reason>`.
+    /// Versioned so the format can change.
+    public var canonicalBytes: Data {
         Data("msc-order-v1|\(action.rawValue)|\(sessionID)|\(sequence)|\(issuedAtMillis)|\(reason)".utf8)
     }
 }
 
 public struct SignedContainmentOrder: Sendable, Equatable, Codable {
     public let order: ContainmentOrder
-    /// Raw 64-byte ES256 signature over `order.canonicalBytes`.
+    /// Raw 64-byte ES256 signature (`r || s`) over `order.canonicalBytes`.
     public let signature: Data
+
+    public init(order: ContainmentOrder, signature: Data) {
+        self.order = order
+        self.signature = signature
+    }
 }
 
 /// Signs orders on the server. The device pins `publicKeyRepresentation`.

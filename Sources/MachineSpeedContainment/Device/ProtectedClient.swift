@@ -9,8 +9,9 @@ public protocol EdgeTransport: Sendable {
 public enum ProtectedCallResult: Sendable, Equatable {
     case ok
     case refused(EdgeResponse)
-    /// Not sent: the device is contained, restricted from this call, or has
-    /// no credentials.
+    /// Not sent: the device is contained or awaiting sign-in, or has no
+    /// credentials. (`.restricted` does not block requests; it only stops
+    /// agent writes.)
     case blockedLocally(String)
 }
 
@@ -30,9 +31,7 @@ public actor ProtectedClient {
     }
 
     public func call(_ endpoint: EdgeEndpoint) async -> ProtectedCallResult {
-        guard await controller.state.allowsAuthenticatedRequests else {
-            return .blockedLocally("contained")
-        }
+        if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }
         let authorization: AuthorizedRequest
         do {
             authorization = try await vault.authorize(method: endpoint.method, url: endpoint.url)
@@ -44,13 +43,19 @@ public actor ProtectedClient {
         }
         // Re-check after the suspension: containment may have landed while
         // the vault was refreshing.
-        guard await controller.state.allowsAuthenticatedRequests else {
-            return .blockedLocally("contained")
-        }
+        if let reason = Self.blockReason(await controller.state) { return .blockedLocally(reason) }
         let response = await transport.send(endpoint, authorization: authorization)
         if case let .revoked(order) = response {
             _ = await controller.apply(order)
         }
         return response.isOK ? .ok : .refused(response)
+    }
+
+    static func blockReason(_ state: ContainmentState) -> String? {
+        switch state {
+        case .normal, .restricted: nil
+        case .contained: "contained"
+        case .awaitingSignIn: "awaiting sign-in"
+        }
     }
 }

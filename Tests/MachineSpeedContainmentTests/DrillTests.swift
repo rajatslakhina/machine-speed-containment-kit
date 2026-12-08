@@ -21,6 +21,7 @@ final class DrillTests: XCTestCase {
         XCTAssertEqual(byScenario[.highImpactBurst]?.attackerSuccesses, 5, "exactly the default high-impact burst capacity")
         XCTAssertEqual(byScenario[.highImpactBurst]?.containedVia, .refusedResponse)
         XCTAssertEqual(byScenario[.promptInjection]?.attackerSuccesses, 0)
+        XCTAssertEqual(byScenario[.promptInjection]?.approvalRequests, 2, "both injected writes reached the sheet")
     }
 
     func testNaiveStackLetsTheAttacksThrough() async throws {

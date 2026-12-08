@@ -43,6 +43,10 @@ public actor ToolGate {
             self.writeVelocity = writeVelocity
             self.maxOpenTurns = max(1, maxOpenTurns)
         }
+
+        var clamped: Configuration {
+            Configuration(writeVelocity: writeVelocity.clamped, maxOpenTurns: maxOpenTurns)
+        }
     }
 
     private struct Registered {
@@ -68,6 +72,7 @@ public actor ToolGate {
         self.approver = approver
         self.policy = policy
         self.clock = clock
+        let configuration = configuration.clamped
         self.configuration = configuration
         writeLimiter = VelocityLimiter(policy: configuration.writeVelocity)
     }

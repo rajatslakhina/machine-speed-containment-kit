@@ -44,6 +44,12 @@ public protocol ProofVerifying: Sendable {
 /// proofs are rejected with `.replayCacheFull` rather than accepted
 /// unrecorded, because accepting a proof you cannot remember is exactly
 /// what lets a captured proof be replayed.
+///
+/// Failing closed turns a shared cache into a lockout lever, so it is
+/// partitioned: each key (thumbprint) may hold at most `maxEntriesPerKey`
+/// live entries. One caller flooding valid proofs from its own key fills
+/// its own quota, not everyone's cache. (`EdgeGuard` also keeps sign-in
+/// proofs in a separate verifier behind a rate limit.)
 public struct DPoPVerifier: ProofVerifying {
     public struct Configuration: Sendable, Equatable {
         /// How far in the past `iat` may be.
@@ -52,24 +58,42 @@ public struct DPoPVerifier: ProofVerifying {
         public var maxSkewMillis: Int64
         /// Upper bound on remembered `jti`s.
         public var replayCacheCapacity: Int
+        /// Upper bound on live remembered proofs per key.
+        public var maxEntriesPerKey: Int
         /// Upper bound on the size of a proof, to cap parsing cost.
         public var maxProofBytes: Int
 
         public init(maxAgeMillis: Int64 = 60_000, maxSkewMillis: Int64 = 5_000,
-                    replayCacheCapacity: Int = 10_000, maxProofBytes: Int = 8_192) {
+                    replayCacheCapacity: Int = 10_000, maxEntriesPerKey: Int = 600,
+                    maxProofBytes: Int = 8_192) {
             self.maxAgeMillis = max(0, maxAgeMillis)
             self.maxSkewMillis = max(0, maxSkewMillis)
             self.replayCacheCapacity = max(1, replayCacheCapacity)
-            self.maxProofBytes = max(256, maxProofBytes)
+            self.maxEntriesPerKey = max(1, maxEntriesPerKey)
+            self.maxProofBytes = max(1_024, maxProofBytes)  // a real ES256 proof is ~600 bytes
+        }
+
+        /// Re-applies the bounds to fields that were set after construction.
+        var clamped: Configuration {
+            Configuration(maxAgeMillis: maxAgeMillis, maxSkewMillis: maxSkewMillis,
+                          replayCacheCapacity: replayCacheCapacity, maxEntriesPerKey: maxEntriesPerKey,
+                          maxProofBytes: maxProofBytes)
         }
     }
 
+    private struct Entry {
+        let thumbprint: String
+        let expiresAt: Int64
+    }
+
     public let configuration: Configuration
-    /// thumbprint|jti → the time after which the entry can be forgotten.
-    private var seen: [String: Int64] = [:]
+    /// thumbprint|jti → owning key and the time after which it can be forgotten.
+    private var seen: [String: Entry] = [:]
+    /// Live entries per thumbprint, kept in step with `seen`.
+    private var perKey: [String: Int] = [:]
 
     public init(configuration: Configuration = Configuration()) {
-        self.configuration = configuration
+        self.configuration = configuration.clamped
     }
 
     /// Number of remembered proofs; exposed for tests and metrics.
@@ -131,13 +155,27 @@ public struct DPoPVerifier: ProofVerifying {
         // Replay check last, and only record proofs that passed everything
         // else, so garbage cannot fill the cache.
         let cacheKey = "\(thumbprint)|\(claims.jti)"
-        if let expiry = seen[cacheKey], expiry > nowMillis { return .rejected(.replayed) }
-        if seen.count >= configuration.replayCacheCapacity {
-            seen = seen.filter { $0.value > nowMillis }
+        if let entry = seen[cacheKey], entry.expiresAt > nowMillis { return .rejected(.replayed) }
+        if seen.count >= configuration.replayCacheCapacity
+            || perKey[thumbprint, default: 0] >= configuration.maxEntriesPerKey {
+            pruneExpired(now: nowMillis)
         }
-        guard seen.count < configuration.replayCacheCapacity else { return .rejected(.replayCacheFull) }
+        guard seen.count < configuration.replayCacheCapacity,
+              perKey[thumbprint, default: 0] < configuration.maxEntriesPerKey
+        else { return .rejected(.replayCacheFull) }
         // An entry must outlive the window in which its iat stays acceptable.
-        seen[cacheKey] = Saturating.add(iatMillis, Saturating.add(configuration.maxAgeMillis, 1))
+        let expiry = Saturating.add(iatMillis, Saturating.add(configuration.maxAgeMillis, 1))
+        if seen.updateValue(Entry(thumbprint: thumbprint, expiresAt: expiry), forKey: cacheKey) == nil {
+            perKey[thumbprint, default: 0] += 1  // bounded by maxEntriesPerKey, cannot overflow
+        }
         return .valid(thumbprint: thumbprint)
+    }
+
+    /// O(n) in the cache size; runs only when a bound is hit.
+    private mutating func pruneExpired(now: Int64) {
+        seen = seen.filter { $0.value.expiresAt > now }
+        var counts: [String: Int] = [:]
+        for entry in seen.values { counts[entry.thumbprint, default: 0] += 1 }
+        perKey = counts
     }
 }

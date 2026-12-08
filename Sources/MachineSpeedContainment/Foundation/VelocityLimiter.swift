@@ -1,9 +1,9 @@
 /// A per-key token bucket with a hard cap on how many keys it tracks.
 ///
-/// Used twice: at the edge, per principal and endpoint class, to stop
-/// machine-speed bursts against high-impact endpoints; and on the device,
-/// per agent turn, to stop a hijacked agent loop from issuing writes faster
-/// than a person could review them.
+/// Used at the edge, per principal and endpoint class, to stop
+/// machine-speed bursts against high-impact endpoints, and for the token
+/// endpoint; and on the device, across all of the agent's writes, to stop a
+/// hijacked agent loop from writing faster than a person could review.
 ///
 /// Integer milli-tokens and saturating arithmetic: no floating point, no
 /// trapping on hostile clocks or configured extremes.
@@ -22,6 +22,11 @@ public struct VelocityLimiter<Key: Hashable & Sendable>: Sendable {
             self.refillPerSecond = max(0, refillPerSecond)
             self.maxTrackedKeys = max(1, maxTrackedKeys)
         }
+
+        /// Re-applies the bounds to fields that were set after construction.
+        var clamped: Policy {
+            Policy(capacity: capacity, refillPerSecond: refillPerSecond, maxTrackedKeys: maxTrackedKeys)
+        }
     }
 
     private struct Bucket: Sendable {
@@ -33,7 +38,7 @@ public struct VelocityLimiter<Key: Hashable & Sendable>: Sendable {
     private var buckets: [Key: Bucket] = [:]
 
     public init(policy: Policy) {
-        self.policy = policy
+        self.policy = policy.clamped
     }
 
     public var trackedKeyCount: Int { buckets.count }
@@ -86,9 +91,11 @@ public struct VelocityLimiter<Key: Hashable & Sendable>: Sendable {
     ///    indistinguishable from an absent one, so this loses nothing;
     /// 2. otherwise evict the single bucket closest to full, which loses
     ///    the least rate-limiting information. The evicted key starts over
-    ///    with a full bucket, so under a sustained flood of distinct keys a
-    ///    limited principal can regain at most one burst. That is the
-    ///    documented price of bounded memory.
+    ///    with a full bucket: each eviction can hand a limited principal at
+    ///    most one extra burst, and an attacker who keeps the table full of
+    ///    drained keys can make that happen repeatedly. That is the
+    ///    documented price of bounded memory. Eviction is O(n) and runs only
+    ///    when a new key arrives at a full table.
     private mutating func makeRoomForNewKey(now: Int64) {
         guard buckets.count >= policy.maxTrackedKeys else { return }
         let full = fullMilli

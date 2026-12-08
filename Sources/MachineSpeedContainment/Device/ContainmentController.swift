@@ -41,16 +41,17 @@ public enum OrderOutcome: Sendable, Equatable {
 
 /// Applies containment orders and owns `ContainmentState`.
 ///
-/// **Ordering guarantee.** On a contain order the state flips to
-/// `.contained` *before* the controller awaits the vault wipe. Anything that
-/// checks state during that suspension (the tool gate, a feature screen)
-/// already sees containment, so there is no window in which credentials
-/// are being wiped but tools still run.
+/// **Ordering guarantee.** When this controller wipes credentials (on a
+/// contain order, or a release that arrives without its contain), the
+/// state changes *before* it awaits the wipe. Anything that checks state
+/// during that suspension (the tool gate, a feature screen) already sees
+/// the new state, so there is no window in which this controller is wiping
+/// credentials while tools still run.
 ///
 /// **Monotonic.** Only a verified release order leaves `.contained`, and
 /// only a new sign-in leaves `.awaitingSignIn`.
 public actor ContainmentController {
-    private let vault: CredentialVault
+    private let vault: any CredentialStore
     private let verifier: OrderVerifier
     private let clock: any ContainmentClock
 
@@ -61,20 +62,27 @@ public actor ContainmentController {
     private var lastAppliedSequence: Int64 = 0
     private var observers: [UUID: AsyncStream<ContainmentState>.Continuation] = [:]
 
-    public init(vault: CredentialVault, verifier: OrderVerifier, clock: any ContainmentClock) {
+    public init(vault: any CredentialStore, verifier: OrderVerifier, clock: any ContainmentClock) {
         self.vault = vault
         self.verifier = verifier
         self.clock = clock
     }
 
-    /// Call after a successful sign-in. Refused while contained: the way
-    /// out of containment is human review, not another login.
+    /// The one way to sign in. Refused (returns false, installs nothing)
+    /// while contained: the way out of containment is human review, not
+    /// another login. Otherwise installs the grant into the vault, binds
+    /// the new session and moves to `.normal`, which also lifts a local
+    /// `.restricted`.
     @discardableResult
-    public func bind(sessionID: String) -> Bool {
+    public func signIn(_ grant: TokenGrant) async -> Bool {
         if case .contained = state { return false }
-        boundSessionID = sessionID
+        boundSessionID = grant.sessionID
         lastAppliedSequence = 0
         transition(to: .normal)
+        await vault.install(grant)
+        // Reentrancy: a contain order for the new session could have landed
+        // during the await; it is newer and wins. Report the outcome.
+        if case .contained = state { return false }
         return true
     }
 
@@ -94,7 +102,18 @@ public actor ContainmentController {
             // above; whatever it set is newer and stays.
             return .applied(state)
         case .release:
-            if case .contained = state { transition(to: .awaitingSignIn) }
+            switch state {
+            case .contained:
+                transition(to: .awaitingSignIn)
+            case .normal, .restricted:
+                // The contain order never arrived (dropped push, device
+                // offline), but a verified release proves the session was
+                // revoked. Its tokens are dead: wipe and ask for sign-in.
+                transition(to: .awaitingSignIn)
+                await vault.revoke(reason: signed.order.reason)
+            case .awaitingSignIn:
+                break
+            }
             return .applied(state)
         }
     }

@@ -176,6 +176,86 @@ final class EdgeGuardTests: XCTestCase {
         }
     }
 
+    /// Sign-in accepts keys nobody has seen, so it is rate-limited and has
+    /// its own replay cache: a flood of fresh-key sign-ins cannot lock an
+    /// existing session out.
+    func testSignInFloodCannotLockOutAnExistingSession() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        var issued = 0
+        var limited = 0
+        for _ in 0..<500 {
+            let floodKey = try SoftwareProofKey()
+            let proof = try DPoPProofBuilder.make(key: floodKey, method: "POST", url: MachineSpeedDrill.tokenURL,
+                                                  accessToken: nil, clock: clock)
+            do {
+                _ = try await edge.issueSession(principal: "flood", scopes: [], proof: proof)
+                issued += 1
+            } catch {
+                if error == .rateLimited { limited += 1 }
+            }
+        }
+        XCTAssertEqual(issued, 19, "the default sign-in burst is 20, one used by the real session")
+        XCTAssertEqual(limited, 481)
+        let response = try await call(edge, MachineSpeedDrill.profile, grant)
+        XCTAssertEqual(response, .ok)
+    }
+
+    /// Even with a generous sign-in budget, sign-in proofs live in their own
+    /// replay cache: filling it cannot touch existing sessions' requests.
+    func testSignInProofsUseTheirOwnReplayCache() async throws {
+        let edge = makeEdge(.init(signInPolicy: .init(capacity: 10_000, refillPerSecond: 0),
+                                  verifier: .init(replayCacheCapacity: 50, maxEntriesPerKey: 50)))
+        let grant = try await signIn(edge)
+        var refused = 0
+        for _ in 0..<200 {
+            let proof = try DPoPProofBuilder.make(key: try SoftwareProofKey(), method: "POST",
+                                                  url: MachineSpeedDrill.tokenURL, accessToken: nil, clock: clock)
+            do { _ = try await edge.issueSession(principal: "flood", scopes: [], proof: proof) } catch { refused += 1 }
+        }
+        XCTAssertEqual(refused, 151, "the sign-in cache holds 50 proofs; the flood fills it")
+        let response = try await call(edge, MachineSpeedDrill.profile, grant)
+        XCTAssertEqual(response, .ok)
+    }
+
+    func testPullPathServesTheNewestOrder() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let contain = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let afterContain = try await call(edge, MachineSpeedDrill.profile, grant)
+        XCTAssertEqual(afterContain, contain.map { .revoked($0) })
+        let release = await edge.release(sessionID: grant.sessionID)
+        let afterRelease = try await call(edge, MachineSpeedDrill.profile, grant)
+        XCTAssertEqual(afterRelease, release.map { .revoked($0) })
+    }
+
+    /// Configuration fields set to hostile values *after* init must be
+    /// clamped again by `EdgeGuard.init`, not trap later.
+    func testOutOfRangeConfigurationSetAfterInitDoesNotTrap() async throws {
+        var configuration = EdgeGuard.Configuration()
+        configuration.tripThreshold = Int.min
+        configuration.stolenTokenThreshold = Int.max
+        configuration.tripWindowMillis = Int64.min
+        configuration.maxSessions = -1
+        configuration.highImpactPolicy.capacity = -5
+        configuration.highImpactPolicy.refillPerSecond = -5
+        configuration.highImpactPolicy.maxTrackedKeys = 0
+        configuration.signInPolicy.capacity = 0
+        configuration.verifier.maxSkewMillis = Int64.min
+        configuration.accessTokenTTLMillis = Int64.max
+        let edge = makeEdge(configuration)
+        let grant = try await signIn(edge)
+        // Capacity clamps to 1 and the trip threshold to 1: one call, one refusal, revoked.
+        let first = try await call(edge, MachineSpeedDrill.transfer, grant)
+        XCTAssertEqual(first, .ok)
+        clock.advance(byMillis: 1)
+        let second = try await call(edge, MachineSpeedDrill.transfer, grant)
+        guard case .revoked = second else { return XCTFail("expected revocation, got \(second)") }
+        for _ in 0..<5 {
+            _ = try await call(edge, MachineSpeedDrill.profile, grant, signer: try SoftwareProofKey())
+        }
+    }
+
     func testRevokeIsIdempotentAndReleaseHasAHigherSequence() async throws {
         let edge = makeEdge()
         let grant = try await signIn(edge)
@@ -212,7 +292,8 @@ final class EdgeGuardTests: XCTestCase {
     }
 
     func testPushOutboxIsBounded() async throws {
-        let edge = makeEdge(.init(maxSessions: 2_000))
+        let edge = makeEdge(.init(maxSessions: 2_000, signInPolicy: .init(capacity: 5_000, refillPerSecond: 0),
+                                  verifier: .init(maxEntriesPerKey: 5_000)))
         for _ in 0..<(EdgeGuard.pushOutboxCapacity + 5) {
             let grant = try await signIn(edge)
             await edge.revoke(sessionID: grant.sessionID, reason: "r")

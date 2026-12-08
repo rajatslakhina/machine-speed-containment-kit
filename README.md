@@ -12,9 +12,9 @@ This Swift package does all three, on the device and at its API edge, and it shi
 | Captured request replayed 50 times | 50 accepted | **0** |
 | Stolen refresh token used before the device | attacker gets fresh tokens | **refused** |
 | 200 high-impact calls in 2 s from a compromised session | 200 accepted | **5** (the configured burst), then contained |
-| Prompt injection in an email asks the agent to forward the inbox and send money | forward runs silently | **both stop at an approval sheet** |
+| Prompt injection in an email asks the agent to forward the inbox and send money | the forward runs silently | **both stop at an approval sheet** |
 
-Those numbers are asserted by tests (`DrillTests`), and every defence in the right-hand column is also tested the other way round: swap it for a deliberately broken one and the test expects the attack to succeed. A CI job deletes each defence in turn and fails if no test notices.
+Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **29 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one defence this README credits, and fails unless a test catches every one.
 
 Demo app: (added after the companion repo is pushed — see below)
 
@@ -42,7 +42,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 │  • short-lived token, single-flight refresh│  proof     │  2 expiry                        │
 │  • generation counter vs. reentrancy       │            │  3 proof: signature, method, URL,│
 │                                            │            │    iat window, jti replay cache, │
-│ ProtectedClient ── refused + signed order ◀┼────────────┤    token hash, key binding       │
+│ ProtectedClient ◀── refused + signed order ┼────────────┤    token hash, key binding       │
 │        │                                   │            │  4 scope                         │
 │        ▼                                   │  silent    │  5 velocity (per principal,      │
 │ ContainmentController (actor) ◀────────────┼── push ────┤    per impact class)             │
@@ -62,44 +62,61 @@ This package treats those as one system problem: credentials, edge policy, clien
 | Type | Role |
 |---|---|
 | `ProofKey`, `SecureEnclaveProofKey`, `SoftwareProofKey`, `ProofKeyFactory` | The device key. Secure Enclave when CryptoKit can make one (non-exportable); otherwise an explicit software fallback, flagged by `isHardwareBacked == false`. |
-| `DPoPProofBuilder`, `DPoPVerifier` | [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) proofs: ES256 over method, URL, `iat`, `jti` and the access-token hash; RFC 7638 thumbprint binding; a bounded replay cache. |
-| `VelocityLimiter` | Integer token bucket with a hard cap on tracked keys. Used at the edge (per principal and impact class) and on the device (agent writes). |
+| `DPoPProofBuilder`, `DPoPVerifier` | [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) proofs: ES256 over method, URL, `iat`, `jti` and the access-token hash; RFC 7638 thumbprint binding; a bounded, per-key-partitioned replay cache. |
+| `VelocityLimiter` | Integer token bucket with a hard cap on tracked keys. Used at the edge (per principal and impact class, and for the token endpoint) and on the device (agent writes). |
 | `EdgeGuard` | Reference edge: sessions, refresh rotation with reuse detection, the five-step request check, automatic revocation, signed containment orders, a push outbox. Written to be ported to your gateway. |
-| `ContainmentOrder`, `OrderVerifier` | Signed contain/release orders with per-session monotonic sequence and age limits. The app pins the edge's public key. |
-| `CredentialVault` | Holds the key and tokens in memory, refreshes once for many callers, wipes on revoke. |
-| `ContainmentController` | The app-wide `ContainmentState`, an `AsyncStream` per observer, order verification. |
-| `ProtectedClient` | Sends requests; a `.revoked` response hands its order straight to the controller. |
+| `ContainmentOrder`, `SignedContainmentOrder`, `OrderVerifier` | Signed contain/release orders with a per-session monotonic sequence and age limits. The app pins the edge's public key. |
+| `CredentialStore`, `CredentialVault` | Holds the key and tokens in memory, refreshes once for many callers, wipes on revoke. |
+| `ContainmentController` | The app-wide `ContainmentState`, an `AsyncStream` per observer, order verification, and the one `signIn(_:)` entry point. |
+| `ProtectedClient` | Sends requests; a `.revoked` response (or a refused refresh) hands its order straight to the controller. |
 | `ToolGate`, `ToolPolicy`, `ProvenancePolicy` | Runs agent tool calls through containment, provenance and velocity checks. |
 | `MachineSpeedDrill`, `NegativeControl` | The drill above, plus the deliberately broken parts it is compared against. |
 
 ## Design decisions and the trade-offs behind them
 
-**Proof-of-possession, not shorter tokens.** Shrinking TTLs only narrows the window; DPoP removes it. Each request carries a proof signed by a key in the Secure Enclave, and the edge only honours the token alongside a proof from the key it was issued to (`cnf.jkt` in RFC 9449 terms). *Rejected:* mTLS client certificates (needs certificate provisioning and breaks behind many TLS-terminating proxies); request signing with an HMAC secret (the secret has to live somewhere copyable).
+**Proof-of-possession, not shorter tokens.** Shrinking TTLs only narrows the window; DPoP removes it. Each request carries a proof signed by a key in the Secure Enclave, and the edge only honours the token alongside a proof from the key it was issued to (`cnf.jkt` in RFC 9449 terms). *Rejected:* mTLS client certificates (they need certificate provisioning and break behind many TLS-terminating proxies); request signing with an HMAC secret (the secret has to live somewhere it can be copied from).
 
-**Proof is checked before velocity.** `EdgeGuard` verifies the proof before it spends any velocity budget. Otherwise a thief holding only the token could drain the victim's budget, or trip the victim's containment, with unsigned noise. `testUnsignedNoiseDoesNotDrainVelocityBudget` sends 100 bad proofs and then a good one, and the CI mutation job moves a velocity check in front of the proof check to show that test notices.
+**Proof is checked before velocity.** `EdgeGuard` verifies the proof before it spends any velocity budget. Otherwise a thief holding only the token could drain the victim's budget, or trip the victim's containment, with unsigned noise. `testUnsignedNoiseDoesNotDrainVelocityBudget` sends 100 bad proofs and then a good one, and a mutation that adds a velocity charge before the proof check shows the test notices.
 
 **A stolen token is evidence, not noise.** Validly signed proofs from the *wrong* key mean the token has left the device. After `stolenTokenThreshold` (default 3) the edge revokes the session. The flip side, stated plainly: someone who steals a token can force that session to be revoked. That is the right outcome for a leaked credential, but it is a deliberate choice.
 
 **Refresh rotation with reuse detection, checked before the proof.** Presenting a retired refresh token revokes the session whichever key signed the request, because holding one at all means the credential leaked. With binding on, the thief's refresh is refused outright; reuse detection is the backstop (the naive drill shows it catching the theft only when the device next refreshes).
 
-**Two delivery paths for containment.** Silent pushes are fast but best-effort: iOS can throttle or drop them. So every refused request for a revoked session carries the same signed order, and `ProtectedClient` applies it. The push gets you seconds; the response path guarantees containment on the device's next call. Orders are signed with a key the app pins, carry a per-session sequence that must increase, and expire after a day, so a captured order cannot be replayed to flip state back. *Rejected:* trusting the push payload because "only our server can send APNs" (a leaked provider key or a debugging tool should not be able to unlock a contained device).
+**Two delivery paths for containment, converging on the newest order.** Silent pushes are fast but best-effort: iOS can throttle or drop them. So every refused request for a revoked session carries the session's **newest** signed order, and `ProtectedClient` applies it. A refresh the server refuses carries the order too. The push gets you seconds; the response path makes the device contain on its next call. Orders are signed with a key the app pins, carry a per-session sequence that must increase, and expire after a day, so a captured order cannot be replayed to flip state back. If only the release arrives (the contain push was dropped and the device was offline), the controller still wipes the credentials and moves to *awaiting sign-in*, rather than staying "normal" with dead tokens. *Rejected:* trusting the push payload because "only our server can send APNs" (a leaked provider key or a debugging tool should not be able to unlock a contained device).
 
-**State flips before the wipe.** On a contain order, `ContainmentController` sets `.contained` *before* it awaits the vault wipe, so anything that checks state during that suspension already sees containment. Leaving `.contained` needs a verified release order; leaving `.awaitingSignIn` needs a new sign-in. `restrict` and `liftRestriction` can never override server containment.
+**State flips before the wipe.** When the controller wipes credentials, it changes the state *before* it awaits the wipe, so anything that checks state during that suspension already sees containment (`testStateFlipsBeforeCredentialsAreWiped` watches the state from inside the wipe). The vault does not wipe itself when a refresh is refused; it surfaces the order so the controller can keep that ordering. Leaving `.contained` needs a verified release order; leaving `.awaitingSignIn` needs `signIn(_:)`, which refuses while contained and installs nothing in that case.
 
 **Reentrancy is handled, not hoped away.** Every `await` inside an actor is a point where the world can change:
 - `CredentialVault` bumps a generation counter on every phase change and only applies a refresh result if the generation it started under is still current. `testRevocationDuringRefreshIsNotUndoneByTheRefreshResult` holds a refresh open, revokes, then releases it.
 - `ToolGate` decides again after the approval sheet returns. If the device was contained, restricted, or the turn took in new untrusted content while the sheet was open, the stale "yes" is voided (`contextChangedDuringApproval`).
-- `ProtectedClient` re-checks containment after the vault's refresh suspension.
+- `ProtectedClient` re-checks containment after the vault's refresh suspension (`testProtectedClientRechecksContainmentAfterRefresh`).
 
-**Coarse taint, on purpose.** Once any untrusted content enters an agent turn, every later write in that turn is treated as possibly steered and asks for approval. Provenance comes from the tool declaration the app registers (`read_email` declares `.untrusted(.email)`), never from the model. *Rejected:* fine-grained data-flow tracking of which tokens influenced which argument; with an LLM in the loop that cannot be done reliably, and a policy that pretends otherwise is the one an injected instruction walks around. The cost is more approval prompts in turns that read outside content.
+**Coarse taint, on purpose.** Once any untrusted content enters an agent turn, every later write in that turn is treated as possibly steered and asks for approval; high-impact writes always ask. Provenance comes from the tool declaration the app registers (`read_email` declares `.untrusted(.email)`), never from the model. *Rejected:* fine-grained data-flow tracking of which tokens influenced which argument. With an LLM in the loop that cannot be done reliably, and a policy that pretends otherwise is the one an injected instruction walks around. The cost is more approval prompts in turns that read outside content.
 
-**Bounded everything.** The replay cache, the velocity tables, the session table, the push outbox, the retired refresh tokens and the open agent turns all have hard caps. When the replay cache is full of live entries it **fails closed** (rejects new proofs) rather than accepting proofs it cannot remember. When the velocity table is full it first drops buckets that have refilled completely (lossless), then evicts the one closest to full; under a sustained flood of distinct principals, an evicted principal can regain at most one burst.
+**Fail closed, but not as a lockout lever.** When the replay cache is full of live entries it **rejects** new proofs rather than accepting proofs it cannot remember. A shared fail-closed cache is a denial-of-service lever, so: each key may hold at most `maxEntriesPerKey` live entries (one caller flooding its own valid proofs fills its own quota); sign-in proofs, which come from keys nobody has seen, go to a **separate** cache behind a token-endpoint rate limit (`signInPolicy`). `testSignInFloodCannotLockOutAnExistingSession` and `testSignInProofsUseTheirOwnReplayCache` check both.
 
-**No trapping arithmetic.** All time and budget maths goes through saturating helpers (`Saturating`), including `Double` → `Int64` conversion. Hostile `iat` values of `Int64.max` and `Int64.min` are rejected, not crashed on (`testHostileIatValuesDoNotTrap`).
+**Bounded everything.** The replay caches, the velocity tables, the session table, the push outbox, the retired refresh tokens and the open agent turns all have hard caps. When the velocity table is full it first drops buckets that have refilled completely (lossless), then evicts the one closest to full; each such eviction can hand that principal one extra burst.
+
+**No trapping arithmetic.** All time and budget maths goes through saturating helpers (`Saturating`), including `Double` → `Int64` conversion. Configuration values are clamped when an `EdgeGuard`, `DPoPVerifier`, `VelocityLimiter` or `ToolGate` is created, including fields set to hostile values after the configuration was built (`testOutOfRangeConfigurationSetAfterInitDoesNotTrap`). Hostile `iat` values of `Int64.max` and `Int64.min` are rejected, not crashed on.
+
+## Porting the edge to your backend
+
+`EdgeGuard` is a reference. A real gateway needs to produce the same wire formats:
+
+- **DPoP proofs** are standard RFC 9449 (`typ: dpop+jwt`, `alg: ES256`, public JWK in the header; `jti`, `htm`, `htu` without query or fragment, `iat` in seconds, `ath`). Bind tokens to the RFC 7638 thumbprint of the proof key.
+- **Containment orders** are JSON-encoded `SignedContainmentOrder` values. The signature is a raw 64-byte ES256 `r || s` over the UTF-8 bytes `msc-order-v1|<action>|<sessionID>|<sequence>|<issuedAtMillis>|<reason>`. The app pins the raw 64-byte P-256 public key (`OrderVerifier(pinnedPublicKey:)`).
+- **Grants** are JSON-encoded `TokenGrant` values (scopes as plain strings).
+- **Your token client** implements `TokenRefreshing` and must throw `EdgeError.revoked(order)` when the server refuses a refresh with a containment order, so the order reaches the controller. `ExternalAPITests` (which imports the module without `@testable`) builds such a client against the public API.
 
 ## Honest limits
 
 - **`EdgeGuard` is a reference, not a server.** It is in-process, in-memory, single-instance and unpersisted. In production these checks belong in your API gateway, with the replay cache and velocity state in a shared store, and the "contain" decision feeding your incident process.
+- **`issueSession` assumes the user already authenticated.** Passwords, passkeys and SSO are not modelled. Its rate limit is one global bucket; a real token endpoint keys it per client (IP, device attestation) so one flood cannot block everyone's sign-in.
+- **Revoked sessions are eventually pruned.** When the session table fills, revoked sessions are dropped first; after that the pull path answers `.unknownToken` with no order, and the device signs in again.
+- **A contained device makes no authenticated calls,** so the release reaches it by silent push. An app that must recover without push needs a status endpoint to poll; that is not modelled here.
+- **Reuse detection remembers the last 8 retired refresh tokens** per session. Older ones are simply unknown.
+- **No DPoP server nonces** (RFC 9449 §8–9). Freshness rests on the `iat` window and the `jti` cache.
+- **Velocity eviction can be gamed slowly.** An attacker who keeps the table full of drained keys can get a limited principal evicted repeatedly, one extra burst each time. Eviction is O(n) and runs only when a new key arrives at a full table.
 - **The Secure Enclave key is per process.** `SecureEnclaveProofKey` creates a new key each launch and does not persist the enclave's key blob, so each launch needs a sign-in. Persisting it (in the Keychain) is left to the app.
 - **`isHardwareBacked` is self-reported.** A server that must *trust* that the key lives in the Secure Enclave needs App Attest as well. This package does not do attestation.
 - **Simulator and CI keys are test keys.** The drill and the tests use `SoftwareProofKey` (one test also exercises `ProofKeyFactory`). The demo app shows whatever `ProofKeyFactory` produced: on the iOS 27.2 Simulator used for its screenshots, CryptoKit reported a Secure Enclave and created the key there. The guarantee that matters (a key that cannot leave the phone) is a property of real device hardware, and nothing in this repo has been run on a physical iPhone.
@@ -112,7 +129,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 ## Install
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "1.0.0")
+.package(url: "https://github.com/rajatslakhina/machine-speed-containment-kit.git", from: "1.1.0")
 ```
 
 ```swift
@@ -127,14 +144,13 @@ iOS 18+ / macOS 15+, Swift 6 language mode, no third-party dependencies (CryptoK
 
 ```swift
 let key = try ProofKeyFactory.makeDeviceKey(policy: .allowSoftwareFallback)
-let vault = CredentialVault(key: key, refresher: MyTokenAPI(), clock: SystemClock(), tokenURL: tokenURL)
+let vault = CredentialVault(key: key, refresher: MyTokenClient(), clock: SystemClock(), tokenURL: tokenURL)
 guard let verifier = OrderVerifier(pinnedPublicKey: pinnedOrderKey) else { throw SetupError.badPinnedOrderKey }
 let containment = ContainmentController(vault: vault, verifier: verifier, clock: SystemClock())
 let client = ProtectedClient(vault: vault, controller: containment, transport: MyURLSessionTransport())
 
-// After sign-in:
-await vault.install(grant)
-await containment.bind(sessionID: grant.sessionID)
+// Sign-in: your server returns a TokenGrant for a proof from `vault.signInProof()`.
+guard await containment.signIn(grant) else { showUnderReview(); return }
 
 // From your silent-push handler:
 _ = await containment.apply(order)
@@ -154,9 +170,9 @@ await gate.register(ToolSpec(name: "transfer", effect: .write(.high), outputProv
 git clone https://github.com/rajatslakhina/machine-speed-containment-kit.git
 cd machine-speed-containment-kit
 swift test
-bash scripts/mutation-check.sh   # each credited defence removed in turn; must print "survivors: 0"
+bash scripts/mutation-check.sh   # 29 mutants; must print "survivors: 0"
 ```
 
 ## Verification
 
-- Verification details are filled in after CI reports (see below).
+VERIFICATION_PLACEHOLDER

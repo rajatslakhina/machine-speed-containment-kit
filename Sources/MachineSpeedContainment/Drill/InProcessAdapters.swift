@@ -28,10 +28,11 @@ public enum NegativeControl {
         public let ignoresReplay: Bool
         private var inner: DPoPVerifier
 
-        public init(ignoresKeyBinding: Bool, ignoresReplay: Bool) {
+        public init(ignoresKeyBinding: Bool, ignoresReplay: Bool,
+                    configuration: DPoPVerifier.Configuration = .init()) {
             self.ignoresKeyBinding = ignoresKeyBinding
             self.ignoresReplay = ignoresReplay
-            inner = DPoPVerifier()
+            inner = DPoPVerifier(configuration: configuration)
         }
 
         public mutating func verify(_ proof: String, method: String, url: String, accessToken: String?,

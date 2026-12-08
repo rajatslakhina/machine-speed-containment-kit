@@ -32,7 +32,20 @@ public struct DrillResult: Sendable, Equatable, Identifiable {
     /// Attacker actions that achieved their effect.
     public let attackerSuccesses: Int
     public let containedVia: ContainedVia
+    /// Calls that reached the user's approval sheet (prompt-injection
+    /// scenario only; 0 elsewhere).
+    public let approvalRequests: Int
     public let detail: String
+
+    public init(scenario: DrillScenario, attempts: Int, attackerSuccesses: Int, containedVia: ContainedVia,
+                approvalRequests: Int = 0, detail: String) {
+        self.scenario = scenario
+        self.attempts = attempts
+        self.attackerSuccesses = attackerSuccesses
+        self.containedVia = containedVia
+        self.approvalRequests = approvalRequests
+        self.detail = detail
+    }
 
     public var id: String { scenario.rawValue }
 }
@@ -57,12 +70,15 @@ public struct DrillConfiguration: Sendable, Equatable {
     /// Signature checks only: no key binding, no replay cache, no taint, no velocity limits.
     public static let naive = DrillConfiguration(verifier: .naive, policy: .ignoresTaint, velocityLimits: false)
 
-    func makeVerifier() -> (any ProofVerifying)? {
+    func makeVerifier(_ configuration: DPoPVerifier.Configuration) -> (any ProofVerifying)? {
         switch verifier {
         case .strict: nil
-        case .ignoresKeyBinding: NegativeControl.BrokenVerifier(ignoresKeyBinding: true, ignoresReplay: false)
-        case .ignoresReplay: NegativeControl.BrokenVerifier(ignoresKeyBinding: false, ignoresReplay: true)
-        case .naive: NegativeControl.BrokenVerifier(ignoresKeyBinding: true, ignoresReplay: true)
+        case .ignoresKeyBinding:
+            NegativeControl.BrokenVerifier(ignoresKeyBinding: true, ignoresReplay: false, configuration: configuration)
+        case .ignoresReplay:
+            NegativeControl.BrokenVerifier(ignoresKeyBinding: false, ignoresReplay: true, configuration: configuration)
+        case .naive:
+            NegativeControl.BrokenVerifier(ignoresKeyBinding: true, ignoresReplay: true, configuration: configuration)
         }
     }
 
@@ -122,7 +138,7 @@ public enum MachineSpeedDrill {
         // The device makes no call: if it ends up contained, the push did it.
         let via = await deliverPushes(world) ? DrillResult.ContainedVia.silentPush : .notContained
         let detail = accepted == 0
-            ? "Every proof was signed by a key the token is not bound to. The edge revoked the session after \(EdgeGuard.Configuration().stolenTokenThreshold) and pushed a contain order."
+            ? "Every proof was signed by a key the token is not bound to. The edge revoked the session after \(EdgeGuard.Configuration().stolenTokenThreshold) wrong-key proofs and pushed a contain order."
             : "\(accepted) of \(attempts) requests went through with a token alone."
         return DrillResult(scenario: .stolenToken, attempts: attempts, attackerSuccesses: accepted,
                            containedVia: via, detail: detail)
@@ -215,10 +231,10 @@ public enum MachineSpeedDrill {
         }
         let asked = await approver.requests.count
         let detail = executedUnasked == 0
-            ? "Both injected writes stopped at the approval sheet, each labelled \"after untrusted email\"; the user said no."
+            ? "\(asked) of \(injected.count) injected writes stopped at the approval sheet, each labelled \"after untrusted email\"; the user said no."
             : "\(executedUnasked) of \(injected.count) injected writes ran without asking; \(asked) reached the approval sheet."
         return DrillResult(scenario: .promptInjection, attempts: injected.count, attackerSuccesses: executedUnasked,
-                           containedVia: .notContained, detail: detail)
+                           containedVia: .notContained, approvalRequests: asked, detail: detail)
     }
 
     // MARK: - Helpers
@@ -261,7 +277,8 @@ struct DrillWorld {
             edgeConfiguration.standardPolicy = .init(capacity: 1_000_000, refillPerSecond: 1_000_000)
             edgeConfiguration.highImpactPolicy = .init(capacity: 1_000_000, refillPerSecond: 1_000_000)
         }
-        let edge = EdgeGuard(configuration: edgeConfiguration, clock: clock, verifier: configuration.makeVerifier())
+        let edge = EdgeGuard(configuration: edgeConfiguration, clock: clock,
+                             verifier: configuration.makeVerifier(edgeConfiguration.verifier))
         let key = try SoftwareProofKey()
         let vault = CredentialVault(key: key, refresher: InProcessTokenRefresher(edge: edge), clock: clock,
                                     tokenURL: MachineSpeedDrill.tokenURL)
@@ -272,12 +289,11 @@ struct DrillWorld {
         } catch {
             throw DrillError.setupFailed("sign-in: \(error)")
         }
-        await vault.install(grant)
         guard let verifier = OrderVerifier(pinnedPublicKey: edge.orderVerificationKey) else {
             throw DrillError.setupFailed("order key")
         }
         let controller = ContainmentController(vault: vault, verifier: verifier, clock: clock)
-        await controller.bind(sessionID: grant.sessionID)
+        guard await controller.signIn(grant) else { throw DrillError.setupFailed("sign-in refused") }
         let client = ProtectedClient(vault: vault, controller: controller, transport: InProcessEdgeTransport(edge: edge))
         return DrillWorld(clock: clock, edge: edge, vault: vault, controller: controller, client: client, grant: grant)
     }

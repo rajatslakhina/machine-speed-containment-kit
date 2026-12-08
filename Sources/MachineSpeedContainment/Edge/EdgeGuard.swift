@@ -33,6 +33,10 @@ public actor EdgeGuard {
         /// revoked. A stolen token is evidence, not just noise.
         public var stolenTokenThreshold: Int
         public var maxSessions: Int
+        /// Velocity budget for the token endpoint (sign-in). Sign-in proofs
+        /// come from keys nobody has seen yet, so without a budget anyone
+        /// could fill the sign-in replay cache and the session table.
+        public var signInPolicy: VelocityLimiter<String>.Policy
         public var verifier: DPoPVerifier.Configuration
 
         public init(
@@ -45,6 +49,7 @@ public actor EdgeGuard {
             tripWindowMillis: Int64 = 10_000,
             stolenTokenThreshold: Int = 3,
             maxSessions: Int = 10_000,
+            signInPolicy: VelocityLimiter<String>.Policy = .init(capacity: 20, refillPerSecond: 5),
             verifier: DPoPVerifier.Configuration = .init()
         ) {
             self.tokenURL = tokenURL
@@ -56,7 +61,19 @@ public actor EdgeGuard {
             self.tripWindowMillis = max(1, tripWindowMillis)
             self.stolenTokenThreshold = max(1, stolenTokenThreshold)
             self.maxSessions = max(1, maxSessions)
+            self.signInPolicy = signInPolicy
             self.verifier = verifier
+        }
+
+        /// The same values passed back through `init`, so fields that were
+        /// set to out-of-range values after construction are clamped again.
+        var clamped: Configuration {
+            Configuration(tokenURL: tokenURL, accessTokenTTLMillis: accessTokenTTLMillis,
+                          refreshWindowMillis: refreshWindowMillis,
+                          standardPolicy: standardPolicy.clamped, highImpactPolicy: highImpactPolicy.clamped,
+                          tripThreshold: tripThreshold, tripWindowMillis: tripWindowMillis,
+                          stolenTokenThreshold: stolenTokenThreshold, maxSessions: maxSessions,
+                          signInPolicy: signInPolicy.clamped, verifier: verifier.clamped)
         }
     }
 
@@ -76,7 +93,13 @@ public actor EdgeGuard {
         /// Refresh tokens this session has rotated away from. Presenting
         /// one means two parties hold the session's refresh credential.
         var retiredRefreshTokens: [String]
+        /// The contain order, once revoked. Never cleared: a release does not
+        /// bring the tokens back.
         var revocation: SignedContainmentOrder?
+        /// The newest order for this session (contain or release). This is
+        /// what the pull path serves, so a device that missed the contain
+        /// push but got the release still converges.
+        var latestOrder: SignedContainmentOrder?
         var orderSequence: Int64
         var highImpactRefusals: [Int64]
         var wrongKeyProofs: Int
@@ -84,6 +107,10 @@ public actor EdgeGuard {
 
     public let configuration: Configuration
     private var verifier: any ProofVerifying
+    /// Sign-in proofs get their own cache, so a flood of sign-ins can never
+    /// fill the cache that existing sessions' requests depend on.
+    private var signInVerifier: DPoPVerifier
+    private var signInLimiter: VelocityLimiter<String>
     private var standardLimiter: VelocityLimiter<VelocityKey>
     private var highImpactLimiter: VelocityLimiter<VelocityKey>
     private let signer = OrderSigner()
@@ -102,9 +129,12 @@ public actor EdgeGuard {
     public init(configuration: Configuration = Configuration(),
                 clock: any ContainmentClock,
                 verifier: (any ProofVerifying)? = nil) {
+        let configuration = configuration.clamped
         self.configuration = configuration
         self.clock = clock
         self.verifier = verifier ?? DPoPVerifier(configuration: configuration.verifier)
+        signInVerifier = DPoPVerifier(configuration: configuration.verifier)
+        signInLimiter = VelocityLimiter(policy: configuration.signInPolicy)
         standardLimiter = VelocityLimiter(policy: configuration.standardPolicy)
         highImpactLimiter = VelocityLimiter(policy: configuration.highImpactPolicy)
     }
@@ -114,10 +144,17 @@ public actor EdgeGuard {
 
     // MARK: - Token endpoint
 
-    /// Login. The DPoP proof establishes which key every later token is bound to.
+    /// Token issuance, called **after** the principal has authenticated
+    /// (password, passkey, SSO — not modelled here). The DPoP proof
+    /// establishes which key every later token is bound to.
+    ///
+    /// Rate-limited before any parsing: this endpoint accepts keys nobody
+    /// has seen, so it is the one place an unauthenticated flood could
+    /// fill shared state.
     public func issueSession(principal: String, scopes: Set<Scope>, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
-        let verdict = verifier.verify(proof, method: "POST", url: configuration.tokenURL,
+        guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }
+        let verdict = signInVerifier.verify(proof, method: "POST", url: configuration.tokenURL,
                                       accessToken: nil, boundThumbprint: nil, nowMillis: now)
         let thumbprint: String
         switch verdict {
@@ -137,6 +174,7 @@ public actor EdgeGuard {
             refreshToken: Self.randomToken(),
             retiredRefreshTokens: [],
             revocation: nil,
+            latestOrder: nil,
             orderSequence: 0,
             highImpactRefusals: [],
             wrongKeyProofs: 0
@@ -155,14 +193,14 @@ public actor EdgeGuard {
         guard let id = sessionByRefreshToken[refreshToken], var session = sessions[id] else {
             throw .unknownRefreshToken
         }
-        if let order = session.revocation { throw .revoked(order) }
+        if session.revocation != nil, let order = session.latestOrder { throw .revoked(order) }
 
         // Reuse is checked before the proof on purpose: holding a retired
         // refresh token at all means the credential leaked, whichever key
         // signs the proof.
         guard refreshToken == session.refreshToken else {
             if let order = revoke(sessionID: id, reason: "refresh_token_reuse") { throw .revoked(order) }
-            throw .signingFailed
+            throw .revocationFailed
         }
         guard now < Saturating.add(session.accessExpiresAt, configuration.refreshWindowMillis) else {
             throw .unknownRefreshToken
@@ -198,7 +236,7 @@ public actor EdgeGuard {
         guard let id = sessionByAccessToken[accessToken], let session = sessions[id] else {
             return .unauthorized(.unknownToken)
         }
-        if let order = session.revocation { return .revoked(order) }
+        if session.revocation != nil, let order = session.latestOrder { return .revoked(order) }
         guard now < session.accessExpiresAt else { return .unauthorized(.expiredToken) }
 
         let verdict = verifier.verify(proof, method: endpoint.method, url: endpoint.url,
@@ -235,6 +273,7 @@ public actor EdgeGuard {
         if let existing = session.revocation { return existing }
         guard let order = makeOrder(.contain, session: &session, reason: reason) else { return nil }
         session.revocation = order
+        session.latestOrder = order
         sessions[sessionID] = session
         enqueuePush(order)
         return order
@@ -246,6 +285,7 @@ public actor EdgeGuard {
     public func release(sessionID: String, reason: String = "human_review_cleared") -> SignedContainmentOrder? {
         guard var session = sessions[sessionID], session.revocation != nil else { return nil }
         guard let order = makeOrder(.release, session: &session, reason: reason) else { return nil }
+        session.latestOrder = order
         sessions[sessionID] = session
         enqueuePush(order)
         return order
@@ -288,7 +328,7 @@ public actor EdgeGuard {
 
     private func noteWrongKeyProof(sessionID: String) -> SignedContainmentOrder? {
         guard var session = sessions[sessionID] else { return nil }
-        session.wrongKeyProofs = min(session.wrongKeyProofs + 1, configuration.stolenTokenThreshold)
+        if session.wrongKeyProofs < configuration.stolenTokenThreshold { session.wrongKeyProofs += 1 }
         sessions[sessionID] = session
         guard session.wrongKeyProofs >= configuration.stolenTokenThreshold else { return nil }
         return revoke(sessionID: sessionID, reason: "stolen_token_use")
@@ -299,7 +339,8 @@ public actor EdgeGuard {
         let windowStart = Saturating.subtract(now, configuration.tripWindowMillis)
         session.highImpactRefusals.removeAll { $0 < windowStart }
         session.highImpactRefusals.append(now)
-        // Bounded: the list never needs more entries than the threshold.
+        // Bounded: the list never needs more entries than the threshold
+        // (which `clamped` guarantees is at least 1, so this cannot trap).
         if session.highImpactRefusals.count > configuration.tripThreshold {
             session.highImpactRefusals.removeFirst(session.highImpactRefusals.count - configuration.tripThreshold)
         }

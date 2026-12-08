@@ -101,14 +101,16 @@ final class VelocityLimiterTests: XCTestCase {
         XCTAssertLessThanOrEqual(limiter.trackedKeyCount, 50)
     }
 
-    func testEvictionDropsFullBucketsBeforeLimitedOnes() {
-        var limiter = VelocityLimiter<String>(policy: .init(capacity: 2, refillPerSecond: 1, maxTrackedKeys: 2))
+    /// Every refilled bucket is dropped at once (step 1), not just one
+    /// victim (step 2): with two full buckets the table shrinks to 2.
+    func testEvictionDropsEveryFullBucketBeforeAnyLimitedOne() {
+        var limiter = VelocityLimiter<String>(policy: .init(capacity: 2, refillPerSecond: 1, maxTrackedKeys: 3))
         XCTAssertTrue(limiter.consume("limited", now: 0))
         XCTAssertTrue(limiter.consume("limited", now: 0))   // empty bucket
-        XCTAssertTrue(limiter.consume("refills", now: 0))   // will refill within 1 s
-        // At t = 1 s "refills" is full again (lossless to drop); "limited" holds 1.
+        XCTAssertTrue(limiter.consume("refillsA", now: 0))  // full again by t = 1 s
+        XCTAssertTrue(limiter.consume("refillsB", now: 0))  // full again by t = 1 s
         XCTAssertTrue(limiter.consume("newcomer", now: 1_000))
-        XCTAssertEqual(limiter.trackedKeyCount, 2)
+        XCTAssertEqual(limiter.trackedKeyCount, 2, "both full buckets dropped; limited + newcomer remain")
         XCTAssertEqual(limiter.remaining("limited", now: 1_000), 1, "the limited principal's state survived eviction")
     }
 
@@ -117,7 +119,9 @@ final class VelocityLimiterTests: XCTestCase {
         for _ in 0..<9 { XCTAssertTrue(limiter.consume("drained", now: 0)) }  // 1 left
         XCTAssertTrue(limiter.consume("light", now: 0))                       // 9 left
         XCTAssertTrue(limiter.consume("newcomer", now: 0))
+        XCTAssertEqual(limiter.trackedKeyCount, 2, "exactly one key was evicted")
         XCTAssertEqual(limiter.remaining("drained", now: 0), 1, "the most-limited key must not be the victim")
+        XCTAssertEqual(limiter.remaining("light", now: 0), 10, "the closest-to-full key was the victim and starts over")
     }
 
     func testExtremePolicyValuesDoNotTrap() {

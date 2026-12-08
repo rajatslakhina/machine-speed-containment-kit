@@ -4,6 +4,16 @@ public struct Scope: Hashable, Sendable, Codable, ExpressibleByStringLiteral, Cu
     public init(_ rawValue: String) { self.rawValue = rawValue }
     public init(stringLiteral value: String) { rawValue = value }
     public var description: String { rawValue }
+
+    /// Encodes as a bare JSON string ("payments:write"), the way servers send scopes.
+    public init(from decoder: any Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 /// How much damage one call can do. High-impact endpoints get a much
@@ -28,13 +38,24 @@ public struct EdgeEndpoint: Hashable, Sendable {
     }
 }
 
-/// What a successful login or refresh hands the device.
-public struct TokenGrant: Sendable, Equatable {
+/// What a successful login or refresh hands the device. Codable and
+/// publicly constructible, so an app's own token client can decode one
+/// from its server's response.
+public struct TokenGrant: Sendable, Equatable, Codable {
     public let sessionID: String
     public let accessToken: String
     public let refreshToken: String
     public let accessExpiresAtMillis: Int64
     public let scopes: Set<Scope>
+
+    public init(sessionID: String, accessToken: String, refreshToken: String,
+                accessExpiresAtMillis: Int64, scopes: Set<Scope>) {
+        self.sessionID = sessionID
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.accessExpiresAtMillis = accessExpiresAtMillis
+        self.scopes = scopes
+    }
 }
 
 /// The edge's answer to one resource request.
@@ -59,11 +80,19 @@ public enum UnauthorizedReason: Sendable, Equatable {
     case invalidProof(ProofRejection)
 }
 
+/// Errors from the token endpoint. An app's own `TokenRefreshing`
+/// implementation should throw `.revoked(order)` when its server refuses a
+/// refresh with a containment order, so the order reaches the device's
+/// `ContainmentController`.
 public enum EdgeError: Error, Equatable, Sendable {
     case invalidProof(ProofRejection)
     case unknownRefreshToken
     case sessionTableFull
+    /// The token endpoint's own velocity budget is spent (see
+    /// `EdgeGuard.Configuration.signInPolicy`).
+    case rateLimited
     /// Refresh refused because the session is revoked; carries the order.
     case revoked(SignedContainmentOrder)
-    case signingFailed
+    /// The edge could not create a signed order (should not happen).
+    case revocationFailed
 }
