@@ -250,8 +250,10 @@ public enum MachineSpeedDrill {
     // MARK: - Helpers
 
     private static func deliverPushes(_ world: DrillWorld) async -> Bool {
-        for order in await world.edge.drainPushOutbox() {
-            _ = await world.controller.apply(order)
+        // Addressed to the principal: every order for this world's account
+        // goes to its one device, which rejects any it is not bound to.
+        for delivery in await world.edge.drainPushDeliveries() where delivery.principal == DrillWorld.principal {
+            _ = await world.controller.apply(delivery.order)
         }
         return await isContained(world)
     }
@@ -273,6 +275,7 @@ actor DecliningApprover: ApprovalProviding {
 
 /// One signed-in device and its edge, freshly built per scenario.
 struct DrillWorld {
+    static let principal = "user-42"
     let clock: ManualClock
     let edge: EdgeGuard
     let vault: CredentialVault
@@ -294,7 +297,7 @@ struct DrillWorld {
                                     tokenURL: MachineSpeedDrill.tokenURL)
         let grant: TokenGrant
         do {
-            grant = try await edge.issueSession(principal: "user-42", scopes: ["profile:read", "payments:write"],
+            grant = try await edge.issueSession(principal: DrillWorld.principal, scopes: ["profile:read", "payments:write"],
                                                 proof: try await vault.signInProof())
         } catch {
             throw DrillError.setupFailed("sign-in: \(error)")

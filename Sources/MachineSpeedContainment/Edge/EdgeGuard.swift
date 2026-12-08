@@ -416,9 +416,11 @@ public actor EdgeGuard {
         return result
     }
 
-    /// Orders waiting for silent-push delivery. Draining hands them to the
-    /// push transport (APNs in production, the drill in tests). Same queue
-    /// as `drainPushDeliveries()`, without the addressing.
+    /// Orders waiting for silent-push delivery, without the principal each
+    /// belongs to. Same queue as `drainPushDeliveries()` (draining either
+    /// empties it). Deprecated: delivering by session alone can strand a
+    /// relaunched device in containment; see `drainPushDeliveries()`.
+    @available(*, deprecated, message: "Use drainPushDeliveries() and deliver each order to every device of its principal")
     public func drainPushOutbox() -> [SignedContainmentOrder] {
         drainPushDeliveries().map(\.order)
     }

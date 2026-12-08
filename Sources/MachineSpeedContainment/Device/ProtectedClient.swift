@@ -12,9 +12,16 @@ public enum ProtectedCallResult: Sendable, Equatable {
     /// The session is gone without containment (never signed in, expired,
     /// or forgotten by the server): show sign-in.
     case needsSignIn
-    /// Not sent: the device is contained or awaiting sign-in, or has no
-    /// credentials. (`.restricted` does not block requests; it only stops
-    /// agent writes.)
+    /// Not sent. The string says why, and not every reason is containment:
+    /// - `"contained"` or `"awaiting sign-in"`: the controller's state;
+    /// - `"revoked: <reason>"`: the vault's credentials were wiped by a
+    ///   containment order;
+    /// - `"refresh failed; try again"`: a transient refresh failure (network,
+    ///   clock skew, rate limit), not containment: retry;
+    /// - `"the device key could not sign a proof"`: the proof key failed.
+    /// Read `ContainmentController.state` to decide whether to show "under
+    /// review". (`.restricted` does not block requests; it only stops agent
+    /// writes. No credentials at all is `.needsSignIn`.)
     case blockedLocally(String)
 }
 

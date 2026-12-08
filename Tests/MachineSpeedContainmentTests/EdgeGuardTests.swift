@@ -68,8 +68,8 @@ final class EdgeGuardTests: XCTestCase {
         guard case let .revoked(order) = third else { return XCTFail("expected revocation, got \(third)") }
         XCTAssertEqual(order.order.reason, "stolen_token_use")
         XCTAssertEqual(order.order.action, .contain)
-        let pushes = await edge.drainPushOutbox()
-        XCTAssertEqual(pushes, [order])
+        let pushes = await edge.drainPushDeliveries()
+        XCTAssertEqual(pushes, [PushDelivery(principal: "user-1", order: order)])
         // The real device now gets the same order on the pull path.
         let device = try await call(edge, MachineSpeedDrill.profile, grant)
         XCTAssertEqual(device, .revoked(order))
@@ -476,13 +476,13 @@ final class EdgeGuardTests: XCTestCase {
         _ = await edge.revoke(sessionID: first.sessionID, reason: "velocity_trip")
         _ = await edge.revoke(sessionID: second.sessionID, reason: "velocity_trip")
         _ = await edge.revoke(sessionID: bystander.sessionID, reason: "manual")
-        _ = await edge.drainPushOutbox()
+        _ = await edge.drainPushDeliveries()
         let releaseValue = await edge.release(sessionID: first.sessionID)
         let release = try XCTUnwrap(releaseValue)
         XCTAssertEqual(release.order.sessionID, first.sessionID)
-        let pushed = await edge.drainPushOutbox()
-        XCTAssertEqual(Set(pushed.map(\.order.sessionID)), [first.sessionID, second.sessionID])
-        XCTAssertTrue(pushed.allSatisfy { $0.order.action == .release })
+        let pushed = await edge.drainPushDeliveries()
+        XCTAssertEqual(Set(pushed.map(\.order.order.sessionID)), [first.sessionID, second.sessionID])
+        XCTAssertTrue(pushed.allSatisfy { $0.order.order.action == .release && $0.principal == "user-1" })
         let again = try await signIn(edge)
         XCTAssertFalse([first.sessionID, second.sessionID].contains(again.sessionID))
         do {
@@ -537,7 +537,7 @@ final class EdgeGuardTests: XCTestCase {
             let grant = try await signIn(edge, principal: "user-\(index)")
             await edge.revoke(sessionID: grant.sessionID, reason: "r")
         }
-        let drained = await edge.drainPushOutbox()
+        let drained = await edge.drainPushDeliveries()
         XCTAssertEqual(drained.count, EdgeGuard.pushOutboxCapacity)
     }
 }

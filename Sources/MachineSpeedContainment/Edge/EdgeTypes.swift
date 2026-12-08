@@ -91,7 +91,9 @@ public enum EdgeError: Error, Equatable, Sendable {
     /// The token endpoint's own velocity budget is spent (see
     /// `EdgeGuard.Configuration.signInPolicy`).
     case rateLimited
-    /// Refresh refused because the session is revoked; carries the order.
+    /// Refresh refused because the session is revoked, or sign-in refused
+    /// because the principal is under containment (adopt that order with
+    /// `ContainmentController.applyRefusedSignIn(_:)`); carries the order.
     case revoked(SignedContainmentOrder)
     /// The edge could not create a signed order (should not happen).
     case revocationFailed
