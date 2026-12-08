@@ -465,6 +465,34 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertNotEqual(again.sessionID, grant.sessionID)
     }
 
+    /// Review clears the account: a trip revokes every session of the
+    /// principal, and releasing the one under review lifts the hold for all
+    /// of them (each gets its own release order). Other principals keep theirs.
+    func testReleaseOfOneSessionLiftsTheHoldForThePrincipal() async throws {
+        let edge = makeEdge()
+        let first = try await signIn(edge)
+        let second = try await signIn(edge)
+        let bystander = try await signIn(edge, principal: "someone-else")
+        _ = await edge.revoke(sessionID: first.sessionID, reason: "velocity_trip")
+        _ = await edge.revoke(sessionID: second.sessionID, reason: "velocity_trip")
+        _ = await edge.revoke(sessionID: bystander.sessionID, reason: "manual")
+        _ = await edge.drainPushOutbox()
+        let releaseValue = await edge.release(sessionID: first.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        XCTAssertEqual(release.order.sessionID, first.sessionID)
+        let pushed = await edge.drainPushOutbox()
+        XCTAssertEqual(Set(pushed.map(\.order.sessionID)), [first.sessionID, second.sessionID])
+        XCTAssertTrue(pushed.allSatisfy { $0.order.action == .release })
+        let again = try await signIn(edge)
+        XCTAssertFalse([first.sessionID, second.sessionID].contains(again.sessionID))
+        do {
+            _ = try await signIn(edge, principal: "someone-else")
+            XCTFail("another principal's hold must stay")
+        } catch let EdgeError.revoked(order) {
+            XCTAssertEqual(order.order.sessionID, bystander.sessionID)
+        }
+    }
+
     /// The refresh window applies to the retry path too: an old token
     /// retried after the window is unknown, not answered with a stale grant.
     func testRetryWithThePreviousTokenAfterTheRefreshWindowIsRefused() async throws {

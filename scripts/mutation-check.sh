@@ -80,6 +80,7 @@ run edge-keys-count-sign-ins $S/Edge/EdgeGuard.swift 'let keys = Saturating.add(
 run edge-trip-principal   $S/Edge/EdgeGuard.swift 'revoke(sessionID: other, reason: "velocity_trip")' '_ = other'
 run edge-principal-cap    $S/Edge/EdgeGuard.swift 'removeSession(oldest.id)' '_ = oldest'
 run edge-principal-hold   $S/Edge/EdgeGuard.swift 'if let held = heldOrder(principal: principal) { throw .revoked(held) }' ''
+run edge-release-principal $S/Edge/EdgeGuard.swift 'for id in (sessionsByPrincipal[target.principal] ?? []).sorted() {' 'for id in [sessionID] {'
 run edge-retry-window     $S/Edge/EdgeGuard.swift 'guard now < Saturating.add(session.accessExpiresAt, configuration.refreshWindowMillis) else {
             throw .unknownRefreshToken' 'guard true else {
             throw .unknownRefreshToken'
@@ -103,6 +104,9 @@ run sign-in-rewipe        $S/Device/ContainmentController.swift 'if case let .co
             _ = reason'
 run sign-in-while-contained $S/Device/ContainmentController.swift 'if case .contained = state { return .refusedWhileContained }' ''
 run controller-observers-finish $S/Device/ContainmentController.swift 'for continuation in observers.values { continuation.finish() }' ''
+run controller-adopt-binds $S/Device/ContainmentController.swift '        boundSessionID = sessionID
+' ''
+run controller-adopt-wipes-previous $S/Device/ContainmentController.swift 'await vault.revoke(sessionID: previous, reason: signed.order.reason)' ''
 
 # Device credentials and client (CredentialVault, ProtectedClient)
 run vault-scoped-wipe     $S/Device/CredentialVault.swift 'if let current = grant, current.sessionID != sessionID { return }' ''
@@ -121,6 +125,7 @@ run client-recheck        $S/Device/ProtectedClient.swift '// the vault was refr
 
 # Agent tools (ToolGate)
 run gate-redecide         $S/Agent/ToolGate.swift 'guard second == first else { return .denied(.contextChangedDuringApproval) }' '_ = second'
+run gate-ingest-counter   $S/Agent/ToolGate.swift 'guard turnAfter.untrustedIngests == turnBefore.untrustedIngests else {' 'guard true else {'
 run gate-epoch            $S/Agent/ToolGate.swift 'guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }' ''
 run gate-taint-on-attempt $S/Agent/ToolGate.swift 'ingest(tool.spec.outputProvenance, into: turnID)
         let output: String

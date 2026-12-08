@@ -14,7 +14,7 @@ This Swift package does all three, on the device and at its API edge, and it shi
 | 200 high-impact calls in 2 s from a compromised session | 200 accepted | **5** (the configured burst), then contained |
 | Prompt injection in an email asks the agent to forward the inbox and send money | the forward runs silently | **both stop at an approval sheet** |
 
-Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **54 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one of the defences this README credits, and fails unless a test catches every one. (Not every sentence below has its own mutant; the script lists exactly which defences do.)
+Those numbers are asserted by tests (`DrillTests`). The drill is also run against deliberately broken parts (`NegativeControl`), and the tests expect each attack to succeed there. On top of that, a CI job runs **58 mutations** (listed in [`scripts/mutation-check.sh`](scripts/mutation-check.sh)), each deleting or weakening one of the defences this README credits, and fails unless a test catches every one. (Not every sentence below has its own mutant; the script lists exactly which defences do.)
 
 Demo app: (added after the companion repo is pushed — see below)
 
@@ -84,11 +84,11 @@ This package treats those as one system problem: credentials, edge policy, clien
 
 **Two delivery paths for containment, converging on the newest order.** Silent pushes are fast but best-effort: iOS can throttle or drop them. So every refused request or refresh for a revoked session carries the session's **newest** signed order, and `ProtectedClient` applies it. An order older than an hour is re-signed with a fresh timestamp (same sequence) before it is served, so a device that comes back days later still accepts it. The push gets you seconds; the response path makes the device contain on its next authenticated call. Orders are signed with a key the app pins, carry a per-session sequence that must increase, and expire after a day, so a captured order cannot be replayed to flip state back. If only the release arrives (the contain push was dropped and the device was offline), the controller still wipes the credentials and moves to *awaiting sign-in*, rather than staying "normal" with dead tokens. *Rejected:* trusting the push payload because "only our server can send APNs" (a leaked provider key or a debugging tool should not be able to unlock a contained device).
 
-**State flips before the wipe.** When the controller wipes credentials, it changes the state *before* it awaits the wipe, so anything that checks state during that suspension already sees containment (`testStateFlipsBeforeCredentialsAreWiped` watches the state from inside the wipe). The vault does not wipe itself when a refresh is refused; it surfaces the order so the controller can keep that ordering. Leaving `.contained` needs a verified release order; leaving `.awaitingSignIn` needs `signIn(_:)`, which refuses while contained and installs nothing in that case (`signInWithOutcome(_:)` says why). The controller's state lives in memory, so the edge also holds containment: while a principal has a revoked, unreleased session, `issueSession` refuses with that session's order. A force-quit and relaunch therefore cannot walk out of containment.
+**State flips before the wipe.** When the controller wipes credentials, it changes the state *before* it awaits the wipe, so anything that checks state during that suspension already sees containment (`testStateFlipsBeforeCredentialsAreWiped` watches the state from inside the wipe). The vault does not wipe itself when a refresh is refused; it surfaces the order so the controller can keep that ordering. Leaving `.contained` needs a verified release order; leaving `.awaitingSignIn` for `.normal` needs `signIn(_:)`, which refuses while contained and installs nothing in that case (`signInWithOutcome(_:)` says why). The controller's state lives in memory, so the edge also holds containment: while a principal has a revoked, unreleased session, `issueSession` refuses with that session's order. The app hands that order to `applyRefusedSignIn(_:)`, which verifies it, binds its session and moves the relaunched device back to `.contained` (agent tools quarantined, network features off), so the release push for that session lands as usual. A force-quit and relaunch therefore cannot walk out of containment, on the server or on the device, as long as the app does this. Review clears the account: `release(sessionID:)` releases every revoked, unreleased session of that principal, so a velocity trip that revoked several devices does not leave sign-in refused afterwards (`testReleaseOfOneSessionLiftsTheHoldForThePrincipal`).
 
 **Reentrancy is handled, not hoped away.** Every `await` inside an actor is a point where the world can change:
 - `CredentialVault` bumps a generation counter on every install, wipe or forget, and applies a refresh result only if that generation is still current *and* the vault still holds the grant the refresh started from. `testRevocationDuringRefreshIsNotUndoneByTheRefreshResult` holds a refresh open, revokes, then releases it. (The second condition, which stops a late waiter writing back a grant a newer refresh already rotated away, has no deterministic test: it needs a scheduling order a test cannot force.)
-- `ToolGate` checks the controller's transition counter and decides again after the approval sheet returns. If containment changed at all while the sheet was open (even contained and then back to normal), or the turn took in new untrusted content, the stale "yes" is voided (`contextChangedDuringApproval`).
+- `ToolGate` checks the controller's transition counter and decides again after the approval sheet returns. If containment changed at all while the sheet was open (even contained and then back to normal), or the turn took in any new untrusted content (even more of a source that already tainted it), the stale "yes" is voided (`contextChangedDuringApproval`).
 - `ProtectedClient` re-checks containment after the vault's refresh suspension (`testProtectedClientRechecksContainmentAfterRefresh`). A request that was in flight while a refresh or a new sign-in replaced its token gets `.unknownToken`; the client drops the grant only if it still holds that token, and otherwise retries once with the new one (`testRequestInFlightAcrossARefreshRetriesInsteadOfSigningOut`).
 - Every containment wipe is **scoped to the order's session**, so a wipe that the vault actor runs late (actors do not promise FIFO order) can never destroy a grant installed by a later sign-in (`testLateReleaseWipeDoesNotDestroyALaterSignIn`, `testContainDuringSignInLeavesTheRealVaultWipedEvenIfTheWipeRunsFirst`). Sign-ins are serialised: an overlapping one is refused.
 
@@ -121,7 +121,7 @@ This package treats those as one system problem: credentials, edge policy, clien
 - **The per-principal session cap can be used to sign other devices out.** Anyone holding the account's primary credentials can sign in `maxSessionsPerPrincipal` times and end the user's other sessions; those devices see `.needsSignIn` (no order, no containment).
 - **Refused requests still use the key's replay quota.** A proof is recorded once it is verified, before scope and velocity are checked, so a client that hammers through 429s can fill its own quota and be refused with `.replayCacheFull` for about a minute (the proof window plus allowed clock skew). Clients should back off on 429.
 - **Revoked sessions are eventually pruned.** When the session table fills, revoked sessions are dropped first; after that the pull path answers `.unknownToken` with no order, and the device signs in again.
-- **Containment state is in memory on the device.** After a relaunch the controller starts `.normal` and has no bound session, so it cannot verify the old session's orders; what keeps the user contained is the edge refusing sign-in for that principal until release. An app that wants the device itself to remember (for offline UI) should persist the contained state, for example in the Keychain. The edge's hold lasts as long as the revoked session is kept; if the session table fills and revoked sessions are pruned, the hold goes with them.
+- **Containment state is in memory on the device.** After a relaunch the controller starts `.normal` with no bound session, and stays that way until the app tries to sign in: only then does the edge's refusal hand it an order to adopt with `applyRefusedSignIn(_:)`. Until that first sign-in attempt the app shows "normal" (it has no tokens, so it makes no authenticated calls, but local agent tools are not yet quarantined). An app that needs the device itself to remember (offline UI, tools available before sign-in) should persist the contained state, for example in the Keychain. The edge's hold lasts as long as the revoked session is kept; if the session table fills and revoked sessions are pruned, the hold goes with them.
 - **A contained device makes no authenticated calls,** so the release reaches it by silent push. An app that must recover without push needs a status endpoint to poll; that is not modelled here.
 - **A session the server has forgotten is not containment.** When the server no longer knows the access token or the refresh token, `ProtectedClient` returns `.needsSignIn` and the vault drops the grant; the app shows sign-in.
 - **Order-signing keys rotate only through app releases,** because they are pinned. A leaked order key needs a release that pins a new one.
@@ -162,6 +162,15 @@ let containment = ContainmentController(vault: vault, verifier: verifier, clock:
 let client = ProtectedClient(vault: vault, controller: containment, transport: MyURLSessionTransport())
 
 // Sign-in: your server returns a TokenGrant for a proof from `vault.signInProof()`.
+// While the account is under review it refuses with the held order instead
+// (EdgeError.revoked): adopt it, so a relaunched device is contained again.
+let grant: TokenGrant
+do {
+    grant = try await requestGrant(proof: vault.signInProof())  // your token-endpoint call
+} catch EdgeError.revoked(let order) {
+    _ = await containment.applyRefusedSignIn(order)
+    showUnderReview(); return
+}
 switch await containment.signInWithOutcome(grant) {
 case .signedIn: break
 case .refusedWhileContained, .containedDuringSignIn: showUnderReview(); return
@@ -186,16 +195,9 @@ await gate.register(ToolSpec(name: "transfer", effect: .write(.high), outputProv
 git clone https://github.com/rajatslakhina/machine-speed-containment-kit.git
 cd machine-speed-containment-kit
 swift test
-bash scripts/mutation-check.sh   # 54 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
+bash scripts/mutation-check.sh   # 58 mutants; needs python3 and perl (both ship with macOS); must print "survivors: 0"
 ```
 
 ## Verification
 
-What was actually run, and what it showed (Xcode 27.2, Swift 6.4.2, Apple silicon Mac):
-
-- **Clean build:** `rm -rf .build && swift build -Xswiftc -warnings-as-errors` succeeds with 0 warnings.
-- **Tests:** `swift test` runs **132 tests, 0 failures**.
-- **Mutation check:** `scripts/mutation-check.sh` builds and tests 54 mutants; **all 54 are killed** (a test fails for each).
-- **CI** ([Actions](https://github.com/rajatslakhina/machine-speed-containment-kit/actions)): three jobs on GitHub's `macos-26` runner: build and test with warnings as errors; build for the iOS Simulator (`generic/platform=iOS Simulator`); and the mutation check. All three were green on the commit that introduced the 132-test suite; the CI log shows "Executed 132 tests, with 0 failures", 54 mutants "killed" and "survivors: 0".
-- **Simulator:** this package has no app of its own. The companion demo app (linked at the top) was built against a tagged release of this package resolved from GitHub, launched on an iOS 27.2 Simulator, and screenshotted; see its README for exactly what was run.
-- **Not done:** no run on a physical iPhone; no load or network testing of the reference edge.
+VERIFICATION_PLACEHOLDER

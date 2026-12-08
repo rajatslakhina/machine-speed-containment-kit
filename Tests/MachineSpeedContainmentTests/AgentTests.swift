@@ -185,6 +185,24 @@ final class ToolGateTests: XCTestCase {
         XCTAssertEqual(outcome, .denied(.contextChangedDuringApproval))
     }
 
+    /// More content from a source that already tainted the turn does not
+    /// change the policy's decision, but the approval is still voided.
+    func testMoreContentFromAnAlreadyTaintingSourceVoidsTheApproval() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let holder = GateHolder()
+        let approver = ScriptedApprover(answer: true) {
+            if let gate = await holder.gate, let turn = await holder.turn {
+                await gate.ingest(.untrusted(.email), into: turn)
+            }
+        }
+        let gate = await makeGate(world, approver: approver)
+        let turn = await gate.beginTurn()
+        await gate.ingest(.untrusted(.email), into: turn)
+        await holder.set(gate, turn)
+        let outcome = await gate.run(call("add_note"), in: turn)
+        XCTAssertEqual(outcome, .denied(.contextChangedDuringApproval))
+    }
+
     func testContainedDeviceRunsNoToolAtAll() async throws {
         let world = try await DrillWorld.make(.hardened)
         let orderValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")

@@ -71,7 +71,7 @@ public enum OrderOutcome: Sendable, Equatable {
 /// installed by a later sign-in.
 ///
 /// **Monotonic.** Only a verified release order leaves `.contained`, and
-/// only a new sign-in leaves `.awaitingSignIn`.
+/// only a new sign-in (or a verified contain order) leaves `.awaitingSignIn`.
 public actor ContainmentController {
     private let vault: any CredentialStore
     private let verifier: OrderVerifier
@@ -101,11 +101,15 @@ public actor ContainmentController {
 
     public var snapshot: ContainmentSnapshot { ContainmentSnapshot(state: state, epoch: epoch) }
 
-    /// The one way to sign in. Refused (returns false, installs nothing)
-    /// while another sign-in is in progress, or while contained: the way out of containment is human review, not
-    /// another login. Otherwise installs the grant into the vault, binds
-    /// the new session and moves to `.normal`, which also lifts a local
-    /// `.restricted`.
+    /// The one way to sign in. Installs the grant into the vault, binds the
+    /// new session and moves to `.normal`, which also lifts a local
+    /// `.restricted`. Returns false in three cases (use
+    /// `signInWithOutcome(_:)` to tell them apart):
+    /// - contained: nothing is installed; the way out of containment is
+    ///   human review, not another login;
+    /// - another sign-in is in progress: nothing is installed;
+    /// - a contain order for the new session landed during the sign-in:
+    ///   the grant was installed and has been wiped again.
     @discardableResult
     public func signIn(_ grant: TokenGrant) async -> Bool {
         await signInWithOutcome(grant) == .signedIn
@@ -166,6 +170,43 @@ public actor ContainmentController {
             }
             return .applied(state)
         }
+    }
+
+    /// Applies the contain order that the edge returned when it refused a
+    /// sign-in (`EdgeError.revoked` from `EdgeGuard.issueSession`), for a
+    /// device that has no session bound to it, typically after a relaunch.
+    ///
+    /// `apply(_:)` cannot take this order: it only accepts orders for the
+    /// bound session, and a relaunched device has none. This method checks
+    /// the signature, age and skew the same way, then binds the order's
+    /// session, moves to `.contained` (agent tools quarantined, network
+    /// features off) and wipes. The release push for that session then
+    /// verifies and moves the device to `.awaitingSignIn`, as it would
+    /// have without the relaunch.
+    ///
+    /// Only a contain order is adopted; a release order goes to
+    /// `apply(_:)`. Already contained: no change. If another session was
+    /// bound (its tokens may still be live), its grant is wiped too, since
+    /// the account is under review.
+    public func applyRefusedSignIn(_ signed: SignedContainmentOrder) async -> OrderOutcome {
+        guard signed.order.action == .contain else { return await apply(signed) }
+        let sessionID = signed.order.sessionID
+        let floor = sessionID == boundSessionID ? lastAppliedSequence : 0
+        if let rejection = verifier.check(signed, expectedSessionID: sessionID,
+                                          lastAppliedSequence: floor, nowMillis: clock.nowMillis()) {
+            return .rejected(rejection)
+        }
+        if case .contained = state { return .applied(state) }
+        let previous = boundSessionID
+        boundSessionID = sessionID
+        lastAppliedSequence = signed.order.sequence
+        // State first, then the wipes (see the ordering guarantee above).
+        transition(to: .contained(reason: signed.order.reason, sinceMillis: clock.nowMillis()))
+        if let previous, previous != sessionID {
+            await vault.revoke(sessionID: previous, reason: signed.order.reason)
+        }
+        await vault.revoke(sessionID: sessionID, reason: signed.order.reason)
+        return .applied(state)
     }
 
     /// Local, device-detected suspicion. Only narrows: no effect unless normal.

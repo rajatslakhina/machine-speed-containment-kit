@@ -33,8 +33,9 @@ public typealias ToolHandler = @Sendable (ToolCall) async throws -> String
 /// waiting for the user's approval (which can take minutes). After the
 /// approval returns, the gate checks the controller's transition counter
 /// and decides again. If containment changed at all while the sheet was
-/// open (even contained and back to normal), or the turn took in new
-/// untrusted content, the stale "yes" does not carry over.
+/// open (even contained and back to normal), or the turn took in any new
+/// untrusted content (even from a source that already tainted it), the
+/// stale "yes" does not carry over.
 public actor ToolGate {
     public struct Configuration: Sendable {
         /// Agent writes that may *execute* (after any approval): burst and rate.
@@ -64,7 +65,13 @@ public actor ToolGate {
     private let clock: any ContainmentClock
     private let configuration: Configuration
     private var tools: [String: Registered] = [:]
-    private var turns: [UInt64: Set<UntrustedSource>] = [:]
+    private struct Turn {
+        var taint: Set<UntrustedSource> = []
+        /// Counts every untrusted ingest, so an approval can tell "more
+        /// email arrived" even when the taint set did not grow.
+        var untrustedIngests: UInt64 = 0
+    }
+    private var turns: [UInt64: Turn] = [:]
     private var nextTurnID: UInt64 = 1
     private var writeLimiter: VelocityLimiter<String>
     private static let writeKey = "agent-writes"
@@ -93,7 +100,7 @@ public actor ToolGate {
         }
         let id = nextTurnID
         nextTurnID &+= 1  // 2^64 turns is unreachable; wrap is harmless
-        turns[id] = []
+        turns[id] = Turn()
         return id
     }
 
@@ -105,10 +112,11 @@ public actor ToolGate {
     /// pasted an email. Taint only grows within a turn.
     public func ingest(_ provenance: Provenance, into turnID: UInt64) {
         guard case let .untrusted(source) = provenance, turns[turnID] != nil else { return }
-        turns[turnID]?.insert(source)
+        turns[turnID]?.taint.insert(source)
+        turns[turnID]?.untrustedIngests &+= 1  // only equality is compared
     }
 
-    public func taint(of turnID: UInt64) -> Set<UntrustedSource>? { turns[turnID] }
+    public func taint(of turnID: UInt64) -> Set<UntrustedSource>? { turns[turnID]?.taint }
 
     public func run(_ call: ToolCall, in turnID: UInt64) async -> ToolOutcome {
         guard let tool = tools[call.name] else { return .denied(.unknownTool) }
@@ -116,8 +124,8 @@ public actor ToolGate {
 
         let before = await controller.snapshot
         // Suspension above: read taint only now.
-        guard let taintBefore = turns[turnID] else { return .denied(.unknownTurn) }
-        let first = policy.decide(tool.spec, taint: taintBefore, state: before.state)
+        guard let turnBefore = turns[turnID] else { return .denied(.unknownTurn) }
+        let first = policy.decide(tool.spec, taint: turnBefore.taint, state: before.state)
 
         var approved = false
         switch first {
@@ -132,8 +140,11 @@ public actor ToolGate {
             // The approval was for the world as it was. Decide again.
             let after = await controller.snapshot
             guard after.epoch == before.epoch else { return .denied(.contextChangedDuringApproval) }
-            guard let taintAfter = turns[turnID] else { return .denied(.unknownTurn) }
-            let second = policy.decide(tool.spec, taint: taintAfter, state: after.state)
+            guard let turnAfter = turns[turnID] else { return .denied(.unknownTurn) }
+            guard turnAfter.untrustedIngests == turnBefore.untrustedIngests else {
+                return .denied(.contextChangedDuringApproval)
+            }
+            let second = policy.decide(tool.spec, taint: turnAfter.taint, state: after.state)
             guard second == first else { return .denied(.contextChangedDuringApproval) }
         }
 

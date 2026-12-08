@@ -209,7 +209,11 @@ public actor EdgeGuard {
     /// principal is revoked and not yet released, sign-in is refused with
     /// that session's order (`.revoked`). The device's containment state is
     /// in memory, so this server-side hold is what stops a force-quit and
-    /// relaunch from walking out of containment.
+    /// relaunch from walking out of containment. The app hands the order to
+    /// `ContainmentController.applyRefusedSignIn(_:)`, which puts the
+    /// relaunched device back in `.contained` so the release push for that
+    /// session lands. `release(sessionID:)` lifts the hold for the whole
+    /// principal.
     public func issueSession(principal: String, scopes: Set<Scope>, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }
@@ -386,13 +390,28 @@ public actor EdgeGuard {
     /// After human review: issues a signed release order. The session's
     /// tokens stay dead; the device must sign in again, which issues a new
     /// session with new tokens.
+    ///
+    /// **Review clears the account, not one device.** Containment holds
+    /// sign-in per principal, so releasing one session also releases every
+    /// other revoked, unreleased session of the same principal (each gets
+    /// its own release order, queued for push). Otherwise a velocity trip,
+    /// which revokes all of the principal's sessions, would leave sign-in
+    /// refused after the review. Returns the order for `sessionID`.
     public func release(sessionID: String, reason: String = "human_review_cleared") -> SignedContainmentOrder? {
-        guard var session = sessions[sessionID], session.revocation != nil else { return nil }
-        guard let order = makeOrder(.release, session: &session, reason: reason) else { return nil }
-        session.latestOrder = order
-        sessions[sessionID] = session
-        enqueuePush(order)
-        return order
+        guard let target = sessions[sessionID], target.revocation != nil else { return nil }
+        var result: SignedContainmentOrder?
+        for id in (sessionsByPrincipal[target.principal] ?? []).sorted() {
+            guard var session = sessions[id], session.revocation != nil else { continue }
+            // Already released sessions keep their order (idempotent), except
+            // the one asked for, which gets a fresh release as before.
+            if id != sessionID, session.latestOrder?.order.action == .release { continue }
+            guard let order = makeOrder(.release, session: &session, reason: reason) else { continue }
+            session.latestOrder = order
+            sessions[id] = session
+            enqueuePush(order)
+            if id == sessionID { result = order }
+        }
+        return result
     }
 
     /// Orders waiting for silent-push delivery. Draining hands them to the

@@ -100,6 +100,68 @@ final class ContainmentControllerTests: XCTestCase {
         XCTAssertEqual(phase, .active(sessionID: "s-new", expiresAtMillis: .max))
     }
 
+    /// After a relaunch nothing is bound, so `apply` cannot take the order
+    /// the edge returns on a refused sign-in; `applyRefusedSignIn` adopts it,
+    /// quarantines the device, and the release push for that session lands.
+    func testRelaunchedDeviceAdoptsTheOrderFromARefusedSignIn() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        _ = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "velocity_trip")
+        // The relaunched app: a fresh vault and controller, nothing bound.
+        let vault = CredentialVault(key: try SoftwareProofKey(), refresher: InProcessTokenRefresher(edge: world.edge),
+                                    clock: world.clock, tokenURL: MachineSpeedDrill.tokenURL)
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: world.edge.orderVerificationKey))
+        let controller = ContainmentController(vault: vault, verifier: verifier, clock: world.clock)
+        let held: SignedContainmentOrder
+        do {
+            _ = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"],
+                                                  proof: try await vault.signInProof())
+            return XCTFail("sign-in must be refused while the principal is contained")
+        } catch let EdgeError.revoked(order) {
+            held = order
+        }
+        let plain = await controller.apply(held)
+        XCTAssertEqual(plain, .rejected(.wrongSession), "apply needs a bound session")
+        let adopted = await controller.applyRefusedSignIn(held)
+        guard case .applied(.contained(reason: "velocity_trip", _)) = adopted else { return XCTFail("\(adopted)") }
+        let state = await controller.state
+        XCTAssertFalse(state.allowsAgentReads, "agent tools are quarantined again")
+        let releaseValue = await world.edge.release(sessionID: world.grant.sessionID)
+        let release = try XCTUnwrap(releaseValue)
+        let released = await controller.apply(release)
+        XCTAssertEqual(released, .applied(.awaitingSignIn))
+        let grant = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"],
+                                                      proof: try await vault.signInProof())
+        let outcome = await controller.signInWithOutcome(grant)
+        XCTAssertEqual(outcome, .signedIn)
+    }
+
+    func testRefusedSignInOrderMustVerify() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let orderValue = await world.edge.revoke(sessionID: world.grant.sessionID, reason: "manual")
+        let order = try XCTUnwrap(orderValue)
+        let otherEdge = EdgeGuard(clock: world.clock)
+        let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: otherEdge.orderVerificationKey))
+        let controller = ContainmentController(vault: world.vault, verifier: verifier, clock: world.clock)
+        let outcome = await controller.applyRefusedSignIn(order)
+        XCTAssertEqual(outcome, .rejected(.badSignature))
+        let state = await controller.state
+        XCTAssertEqual(state, .normal)
+    }
+
+    /// A refused sign-in means the account is under review: adopting the
+    /// order also wipes a session this device still had bound.
+    func testAdoptingARefusedSignInOrderAlsoWipesTheBoundSession() async throws {
+        let world = try await DrillWorld.make(.hardened)
+        let second = try await world.edge.issueSession(principal: "user-42", scopes: ["profile:read"],
+                                                       proof: try await world.vault.signInProof())
+        let orderValue = await world.edge.revoke(sessionID: second.sessionID, reason: "stolen_token_use")
+        let order = try XCTUnwrap(orderValue)
+        let outcome = await world.controller.applyRefusedSignIn(order)
+        guard case .applied(.contained) = outcome else { return XCTFail("\(outcome)") }
+        let phase = await world.vault.phase
+        XCTAssertEqual(phase, .revoked(reason: "stolen_token_use"))
+    }
+
     func testSignInLiftsALocalRestriction() async throws {
         let world = try await DrillWorld.make(.hardened)
         await world.controller.restrict(reason: "agent_write_velocity")
