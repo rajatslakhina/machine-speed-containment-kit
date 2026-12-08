@@ -27,7 +27,7 @@ jobs:
         run: xcodebuild -scheme MachineSpeedContainment -destination 'generic/platform=iOS Simulator' build
 
   mutation:
-    name: Mutation check (every credited defence is load-bearing)
+    name: Mutation check (54 mutants; every one must be killed)
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v5

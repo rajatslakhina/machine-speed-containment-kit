@@ -42,6 +42,18 @@ public struct ContainmentSnapshot: Sendable, Equatable {
     public let epoch: UInt64
 }
 
+/// Why `signIn` did or did not install the grant.
+public enum SignInOutcome: Sendable, Equatable {
+    case signedIn
+    /// The device is contained; only a verified release lifts it.
+    case refusedWhileContained
+    /// Another sign-in was already running; this grant was not installed.
+    case refusedSignInInProgress
+    /// A contain order for the new session landed during the sign-in; the
+    /// grant was installed and wiped again.
+    case containedDuringSignIn
+}
+
 public enum OrderOutcome: Sendable, Equatable {
     case applied(ContainmentState)
     case rejected(OrderRejection)
@@ -96,13 +108,19 @@ public actor ContainmentController {
     /// `.restricted`.
     @discardableResult
     public func signIn(_ grant: TokenGrant) async -> Bool {
+        await signInWithOutcome(grant) == .signedIn
+    }
+
+    /// `signIn(_:)` with the reason, so an app can tell "under review"
+    /// from "another sign-in is running".
+    public func signInWithOutcome(_ grant: TokenGrant) async -> SignInOutcome {
         // One sign-in at a time: two overlapping ones could install in
         // either order and leave the controller bound to one session while
         // the vault holds the other.
-        guard !signInInProgress else { return false }
+        guard !signInInProgress else { return .refusedSignInInProgress }
         signInInProgress = true
         defer { signInInProgress = false }
-        if case .contained = state { return false }
+        if case .contained = state { return .refusedWhileContained }
         boundSessionID = grant.sessionID
         lastAppliedSequence = 0
         transition(to: .normal)
@@ -113,9 +131,9 @@ public actor ContainmentController {
         // Wipe again so the device never ends up contained with live tokens.
         if case let .contained(reason, _) = state {
             await vault.revoke(sessionID: grant.sessionID, reason: reason)
-            return false
+            return .containedDuringSignIn
         }
-        return true
+        return .signedIn
     }
 
     /// Applies a signed order from a silent push or a refused response.

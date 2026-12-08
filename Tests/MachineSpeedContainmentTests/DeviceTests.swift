@@ -153,8 +153,10 @@ final class ContainmentControllerTests: XCTestCase {
         let verifier = try XCTUnwrap(OrderVerifier(pinnedPublicKey: edge.orderVerificationKey))
         let controller = ContainmentController(vault: spy, verifier: verifier, clock: clock)
         await spy.onNextInstall { _ = await controller.apply(order) }
-        let signedIn = await controller.signIn(grant)
-        XCTAssertFalse(signedIn)
+        let outcome = await controller.signInWithOutcome(grant)
+        XCTAssertEqual(outcome, .containedDuringSignIn)
+        let refusedNow = await controller.signInWithOutcome(grant)
+        XCTAssertEqual(refusedNow, .refusedWhileContained)
         let state = await controller.state
         guard case .contained = state else { return XCTFail("\(state)") }
     }
@@ -258,10 +260,18 @@ final class ContainmentControllerTests: XCTestCase {
         XCTAssertTrue(first)
         let second = await overlapping.value
         XCTAssertEqual(second, false)
+        // The outcome API tells the app why.
+        let overlappingOutcome = OutcomeEnumBox()
+        await spy.onNextInstall {
+            await overlappingOutcome.set(await controller.signInWithOutcome(makeGrant(sessionID: "s-4", expiresAt: .max)))
+        }
+        _ = await controller.signInWithOutcome(makeGrant(sessionID: "s-5", expiresAt: .max))
+        let why = await overlappingOutcome.value
+        XCTAssertEqual(why, .refusedSignInInProgress)
         let bound = await controller.boundSessionID
-        XCTAssertEqual(bound, "s-2")
+        XCTAssertEqual(bound, "s-5", "only the sign-ins that were not overlapped took effect")
         let installs = await spy.installs.map(\.sessionID)
-        XCTAssertEqual(installs, ["s-2"])
+        XCTAssertEqual(installs, ["s-2", "s-5"], "the overlapping s-3 and s-4 were never installed")
     }
 
     /// A request in flight while a refresh replaced its token gets
@@ -446,7 +456,12 @@ final class CredentialVaultTests: XCTestCase {
         // Hold the refresh open until all ten callers are suspended on it,
         // so a broken single-flight would have started ten refreshes.
         await refresher.waitForCalls(1)
-        while await vault.refreshWaiters < 10 { await Task.yield() }
+        var waiting = 0
+        for _ in 0..<500 where waiting < 10 {
+            waiting = await vault.refreshWaiters
+            if waiting < 10 { try? await Task.sleep(nanoseconds: 10_000_000) }
+        }
+        XCTAssertEqual(waiting, 10, "all ten callers must be suspended on the one refresh")
         await refresher.release()
         for task in tasks {
             let auth = try await task.value

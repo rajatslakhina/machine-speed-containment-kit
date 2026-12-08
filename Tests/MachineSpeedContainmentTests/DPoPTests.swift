@@ -227,10 +227,16 @@ final class DPoPTests: XCTestCase {
         XCTAssertEqual(verifier.replayCacheCount, 0)
     }
 
-    func testSoftwareKeyIsNotHardwareBackedAndSignsVerifiableProofs() throws {
-        XCTAssertFalse(key.isHardwareBacked)
-        var verifier = DPoPVerifier()
-        XCTAssertEqual(verify(try proof(), &verifier), .valid(thumbprint: key.publicJWK.thumbprint))
+    /// The software key's raw signature is the 64-byte r||s form JOSE
+    /// needs, and it verifies against its own published JWK.
+    func testSoftwareKeySignsRawSixtyFourByteSignaturesForItsJWK() throws {
+        let message = Data("hello".utf8)
+        let raw = try key.sign(message)
+        XCTAssertEqual(raw.count, 64)
+        let publicKey = try XCTUnwrap(key.publicJWK.cryptoKitKey())
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: raw)
+        XCTAssertTrue(publicKey.isValidSignature(signature, for: message))
+        XCTAssertFalse(publicKey.isValidSignature(signature, for: Data("other".utf8)))
     }
 
     /// Where the machine can make a Secure Enclave key, proofs it signs

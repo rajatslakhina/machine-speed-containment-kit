@@ -59,10 +59,12 @@ public enum VaultPhase: Sendable, Equatable {
 /// token, the refresh token, single-flight refresh, and revocation.
 ///
 /// **Reentrancy guarantee.** `authorize` suspends while a refresh is in
-/// flight. Containment can run during that suspension. Every phase change
-/// bumps `generation`, and a refresh result is applied only if the
-/// generation it started under is still current, so a refresh that
-/// completes after `revoke` can never resurrect wiped credentials.
+/// flight. Containment can run during that suspension. Every install, wipe
+/// or forget bumps `generation`, and a refresh result is applied only if
+/// the generation it started under is still current *and* the vault still
+/// holds the grant the refresh started from. So a refresh that completes
+/// after `revoke` can never resurrect wiped credentials, and a late waiter
+/// can never write back a grant a newer refresh rotated away.
 ///
 /// Tokens are held in memory only and never written to disk: they are
 /// short-lived and bound to a key, so persisting them buys little and adds
@@ -88,6 +90,8 @@ public actor CredentialVault: CredentialStore {
     /// newer one. Wrap-around after 2^64 refreshes is unreachable and
     /// harmless (only equality is compared).
     private var refreshTaskID: UInt64 = 0
+    /// The refresh token the in-flight refresh was started with.
+    private var refreshTaskStartToken = ""
     /// Callers currently suspended on a refresh. Internal, for tests that
     /// must know every caller is waiting before letting the refresh finish.
     private(set) var refreshWaiters = 0
@@ -208,9 +212,11 @@ public actor CredentialVault: CredentialStore {
         let startedUnder = generation
         let task: Task<TokenGrant, any Error>
         let taskID: UInt64
+        let startToken: String
         if let inFlight = refreshTask, refreshTaskGeneration == startedUnder {
             task = inFlight
             taskID = refreshTaskID
+            startToken = refreshTaskStartToken
         } else {
             let proof: String
             do {
@@ -223,6 +229,8 @@ public actor CredentialVault: CredentialStore {
             task = Task { try await refresher.refresh(refreshToken: refreshToken, proof: proof) }
             refreshTaskID &+= 1
             taskID = refreshTaskID
+            startToken = refreshToken
+            refreshTaskStartToken = refreshToken
             refreshTask = task
             refreshTaskGeneration = startedUnder
         }
@@ -245,6 +253,13 @@ public actor CredentialVault: CredentialStore {
         if refreshTaskID == taskID { refreshTask = nil }
         switch result {
         case let .success(newGrant):
+            // Apply only if the vault still holds the grant this refresh
+            // started from. A late waiter must never write back a grant
+            // that a newer refresh already rotated away.
+            guard grant?.refreshToken == startToken else {
+                if let held = grant { return held }
+                throw VaultError.signedOut
+            }
             grant = newGrant
             return newGrant
         case let .failure(error):

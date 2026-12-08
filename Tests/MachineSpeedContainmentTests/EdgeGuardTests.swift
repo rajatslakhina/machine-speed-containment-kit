@@ -15,10 +15,11 @@ final class EdgeGuardTests: XCTestCase {
         EdgeGuard(configuration: configuration, clock: clock)
     }
 
-    private func signIn(_ edge: EdgeGuard, scopes: Set<Scope> = ["profile:read", "payments:write"]) async throws -> TokenGrant {
+    private func signIn(_ edge: EdgeGuard, principal: String = "user-1",
+                        scopes: Set<Scope> = ["profile:read", "payments:write"]) async throws -> TokenGrant {
         let proof = try DPoPProofBuilder.make(key: key, method: "POST", url: MachineSpeedDrill.tokenURL,
                                               accessToken: nil, clock: clock)
-        return try await edge.issueSession(principal: "user-1", scopes: scopes, proof: proof)
+        return try await edge.issueSession(principal: principal, scopes: scopes, proof: proof)
     }
 
     private func call(_ edge: EdgeGuard, _ endpoint: EdgeEndpoint, _ grant: TokenGrant,
@@ -256,9 +257,9 @@ final class EdgeGuardTests: XCTestCase {
         }
     }
 
-    /// Sign-in accepts keys nobody has seen, so it is rate-limited, and the
-    /// key table is sized for a window of sign-ins: a flood of fresh-key
-    /// sign-ins cannot lock an existing session out.
+    /// Sign-in accepts keys nobody has seen, so it is rate-limited: a flood
+    /// is refused after the burst and the existing session keeps working.
+    /// (Key-table sizing for sign-in churn: `testKeyTableCountsSignInChurn`.)
     func testSignInFloodCannotLockOutAnExistingSession() async throws {
         let edge = makeEdge()
         let grant = try await signIn(edge)
@@ -442,6 +443,44 @@ final class EdgeGuardTests: XCTestCase {
         XCTAssertNil(unknown)
     }
 
+    /// The device's containment state is in memory, so a relaunch would
+    /// start "normal". The edge refuses sign-in for a principal with an
+    /// unreleased revocation, answering with the session's order.
+    func testSignInIsRefusedWhileThePrincipalIsContainedUntilRelease() async throws {
+        let edge = makeEdge()
+        let grant = try await signIn(edge)
+        let containValue = await edge.revoke(sessionID: grant.sessionID, reason: "manual")
+        let contain = try XCTUnwrap(containValue)
+        do {
+            _ = try await signIn(edge)
+            XCTFail("sign-in must be refused while contained")
+        } catch let EdgeError.revoked(order) {
+            XCTAssertEqual(order.order.sequence, contain.order.sequence)
+            XCTAssertEqual(order.order.action, .contain)
+        }
+        let other = try await signIn(edge, principal: "someone-else")
+        XCTAssertFalse(other.sessionID.isEmpty, "other principals are unaffected")
+        _ = await edge.release(sessionID: grant.sessionID)
+        let again = try await signIn(edge)
+        XCTAssertNotEqual(again.sessionID, grant.sessionID)
+    }
+
+    /// The refresh window applies to the retry path too: an old token
+    /// retried after the window is unknown, not answered with a stale grant.
+    func testRetryWithThePreviousTokenAfterTheRefreshWindowIsRefused() async throws {
+        let edge = makeEdge(.init(accessTokenTTLMillis: 1_000, refreshWindowMillis: 1_000))
+        let grant = try await signIn(edge)
+        _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: try refreshProof())
+        clock.advance(byMillis: 2_500)  // past the rotated grant's expiry + window, rotation never used
+        let retryProof = try refreshProof()
+        do {
+            _ = try await edge.refresh(refreshToken: grant.refreshToken, proof: retryProof)
+            XCTFail("a retry after the window must be refused")
+        } catch {
+            XCTAssertEqual(error, .unknownRefreshToken)
+        }
+    }
+
     func testSessionTableFailsClosedWhenFullOfLiveSessions() async throws {
         let edge = makeEdge(.init(maxSessions: 2))
         _ = try await signIn(edge)
@@ -458,7 +497,7 @@ final class EdgeGuardTests: XCTestCase {
         let edge = makeEdge(.init(maxSessions: 1))
         let first = try await signIn(edge)
         await edge.revoke(sessionID: first.sessionID, reason: "manual")
-        _ = try await signIn(edge)
+        _ = try await signIn(edge, principal: "user-2")
         let count = await edge.sessionCount
         XCTAssertEqual(count, 1)
     }
@@ -466,8 +505,8 @@ final class EdgeGuardTests: XCTestCase {
     func testPushOutboxIsBounded() async throws {
         let edge = makeEdge(.init(maxSessions: 2_000, signInPolicy: .init(capacity: 5_000, refillPerSecond: 0),
                                   verifier: .init(maxEntriesPerKey: 5_000)))
-        for _ in 0..<(EdgeGuard.pushOutboxCapacity + 5) {
-            let grant = try await signIn(edge)
+        for index in 0..<(EdgeGuard.pushOutboxCapacity + 5) {
+            let grant = try await signIn(edge, principal: "user-\(index)")
             await edge.revoke(sessionID: grant.sessionID, reason: "r")
         }
         let drained = await edge.drainPushOutbox()

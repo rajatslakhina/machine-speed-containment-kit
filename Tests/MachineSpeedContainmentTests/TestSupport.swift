@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import XCTest
 @testable import MachineSpeedContainment
 
 /// Builds a compact JWS from arbitrary header and claims JSON, so tests can
@@ -46,8 +47,13 @@ actor GatedRefresher: TokenRefreshing {
         waiters.removeAll()
     }
 
-    func waitForCalls(_ count: Int) async {
-        while calls < count { await Task.yield() }
+    /// Waits (up to ~5 s) for `count` refresh calls; fails instead of hanging.
+    func waitForCalls(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<500 {
+            if calls >= count { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("expected \(count) refresh call(s), saw \(calls)", file: file, line: line)
     }
 
     func setResult(_ newResult: Result<TokenGrant, EdgeError>) { result = newResult }
@@ -177,4 +183,9 @@ actor HookTransport: EdgeTransport {
 actor OutcomeBox {
     private(set) var value: Bool?
     func set(_ newValue: Bool) { value = newValue }
+}
+
+actor OutcomeEnumBox {
+    private(set) var value: SignInOutcome?
+    func set(_ newValue: SignInOutcome) { value = newValue }
 }

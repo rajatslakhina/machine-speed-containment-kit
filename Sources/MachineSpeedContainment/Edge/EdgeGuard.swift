@@ -204,9 +204,16 @@ public actor EdgeGuard {
     /// Rate-limited before any parsing: this endpoint accepts keys nobody
     /// has seen, so it is the one place an unauthenticated flood could
     /// fill shared state.
+    ///
+    /// **Containment holds across sign-ins.** While any session of this
+    /// principal is revoked and not yet released, sign-in is refused with
+    /// that session's order (`.revoked`). The device's containment state is
+    /// in memory, so this server-side hold is what stops a force-quit and
+    /// relaunch from walking out of containment.
     public func issueSession(principal: String, scopes: Set<Scope>, proof: String) throws(EdgeError) -> TokenGrant {
         let now = clock.nowMillis()
         guard signInLimiter.consume("token-endpoint", now: now) else { throw .rateLimited }
+        if let held = heldOrder(principal: principal) { throw .revoked(held) }
         let verdict = verifier.verify(proof, method: "POST", url: configuration.tokenURL,
                                       accessToken: nil, boundThumbprint: nil, nowMillis: now)
         let thumbprint: String
@@ -449,6 +456,18 @@ public actor EdgeGuard {
             revoke(sessionID: other, reason: "velocity_trip")
         }
         return revoke(sessionID: sessionID, reason: "velocity_trip")
+    }
+
+    /// The contain order of any session of `principal` that is revoked and
+    /// not released, or nil.
+    private func heldOrder(principal: String) -> SignedContainmentOrder? {
+        for id in sessionsByPrincipal[principal] ?? [] {
+            guard let session = sessions[id], session.revocation != nil,
+                  session.latestOrder?.order.action == .contain
+            else { continue }
+            return servedOrder(sessionID: id)
+        }
+        return nil
     }
 
     /// The session's newest order, re-signed with a fresh `issuedAtMillis`
